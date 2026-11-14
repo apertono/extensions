@@ -1,0 +1,47 @@
+# BitTorrent: finds a release, downloads it through the rqbit sidecar. Torznab fallback is optional.
+services:
+  rqbit:
+    image: ikatson/rqbit:9.0.1
+    environment:
+      RQBIT_HTTP_API_LISTEN_ADDR: 0.0.0.0:3030
+      RQBIT_LSD_DISABLE: "true"
+      RQBIT_UPNP_PORT_FORWARD_DISABLE: "true"
+      RQBIT_IPV4_ONLY: "true"
+    volumes:
+      - ${RQBIT_DATA:-rqbit-data}:/data
+    command: ["server", "start", "--persistence-location", "/data/session", "/data"]
+    expose:
+      - "3030"
+    restart: unless-stopped
+    # rqbit has no memory cap of its own: without one it grew to 18 GB in days. At the cap the
+    # kernel restarts it. No swap: swapping is what stalls the host.
+    mem_limit: 4g
+    memswap_limit: 4g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  bittorrent:
+    build: extensions/bittorrent
+    environment:
+      RQBIT_URL: http://rqbit:3030
+      RQBIT_OUTPUT: /data/rqbit
+      TORZNAB_URL: ${TORZNAB_URL:-}
+      TORZNAB_APIKEY: ${TORZNAB_APIKEY:-}
+      TORZNAB_TIMEOUT_S: ${TORZNAB_TIMEOUT_S:-}
+      STORAGE_LIMIT_GB: ${STORAGE_LIMIT_GB:-}
+      STORAGE_MIN_FREE_GB: ${STORAGE_MIN_FREE_GB:-}
+    volumes:
+      - bt-data:/data
+      # The same volume as rqbit: free space is measured on the disk with the downloads.
+      - ${RQBIT_DATA:-rqbit-data}:/data/rqbit
+    mem_limit: 1g
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+volumes:
+  bt-data:
+  rqbit-data:

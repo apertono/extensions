@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bittorrent_ext"
+version = "0.1.0"
+description = "Apertonodo BitTorrent extension"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.141.1",
+    "uvicorn[standard]>=0.32",
+    "httpx==0.28.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "libtorrent==2.1.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["bittorrent_ext*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

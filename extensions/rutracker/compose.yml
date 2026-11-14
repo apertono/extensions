@@ -1,0 +1,18 @@
+# RuTracker: the release list (its own schema in the core's Postgres). Added after bittorrent:
+# bittorrent asks it for releases and for the catalog.
+services:
+  rutracker:
+    build: extensions/rutracker
+    environment:
+      DATABASE_URL: postgresql://music:${POSTGRES_PASSWORD:-music}@postgres:5432/music
+      RELEASE_INDEX_PROXY: ${MUSICBRAINZ_PROXY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "8080"
+    restart: unless-stopped
+
+  bittorrent:
+    environment:
+      INDEX_URLS: http://rutracker:8080

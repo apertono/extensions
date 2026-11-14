@@ -1,0 +1,13 @@
+rqbit
+Copyright 2021 Igor Katson
+
+Licensed under the Apache License, Version 2.0.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Source: https://github.com/ikatson/rqbit
+Pinned version: 9.0.1
+Commit: a499d2f243d124e144aef137afe7cb304a6e3f36
+Docker image: ikatson/rqbit:9.0.1
+Full license text: third_party/licenses/Apache-2.0.txt

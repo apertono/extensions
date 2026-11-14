@@ -1,0 +1,9 @@
+# Your own music folder (read only). Set MUSIC_PATH in .env; empty means ./music.
+services:
+  folder:
+    build: extensions/folder
+    environment:
+      MUSIC_DIR: /music
+    volumes:
+      - ${MUSIC_PATH:-./music}:/music:ro
+    restart: unless-stopped

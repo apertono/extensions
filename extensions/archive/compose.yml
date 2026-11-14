@@ -1,0 +1,10 @@
+# Internet Archive.
+services:
+  archive:
+    build: extensions/archive
+    volumes:
+      - archive-data:/data
+    restart: unless-stopped
+
+volumes:
+  archive-data:

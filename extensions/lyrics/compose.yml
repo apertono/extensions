@@ -1,0 +1,12 @@
+# Song lyrics from LRCLIB. The core reaches it through LYRICS_URL (http://lyrics:8080).
+services:
+  lyrics:
+    build: extensions/lyrics
+    environment:
+      LRCLIB_PROXY: ${MUSICBRAINZ_PROXY:-}
+    volumes:
+      - lyrics-data:/data
+    restart: unless-stopped
+
+volumes:
+  lyrics-data:
