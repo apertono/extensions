@@ -2,6 +2,8 @@
 
 [English version](README.md)
 
+Статус: бета, версия `v0.9.0-beta`, как у ядра Apertonodo.
+
 Расширения для [Apertonodo](https://github.com/apertono) — личного музыкального сервера, который вы
 ставите у себя (ядро: [github.com/reynikman/apertonodo](https://github.com/reynikman/apertonodo)). Ядро не знает, откуда берётся файл: оно говорит с расширением по HTTP-договору
 `contracts/extension-api.md`. В этом репозитории пять расширений. Каждое добавляется одной командой в папке
@@ -86,4 +88,4 @@ DATABASE_URL=postgresql://user:pass@localhost:5432/test bash scripts/extension_t
 
 ## Лицензия
 
-См. `LICENSE`. `rqbit` — отдельная программа со своей лицензией: `bittorrent/licenses/rqbit-NOTICE.txt`.
+См. `LICENSE`. `rqbit` — отдельная программа со своей лицензией: `extensions/bittorrent/licenses/rqbit-NOTICE.txt`.

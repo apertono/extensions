@@ -2,6 +2,8 @@
 
 [Русская версия](README.ru.md)
 
+Status: beta, version `v0.9.0-beta`, the same as the Apertonodo core.
+
 Extensions for [Apertonodo](https://github.com/apertono), a private self-hosted music server (core: [github.com/reynikman/apertonodo](https://github.com/reynikman/apertonodo)). The core
 knows nothing about where a file comes from; it talks to extensions over the HTTP contract in
 `contracts/extension-api.md`. This repository holds five of them. Each is added by one command run in the
@@ -87,4 +89,4 @@ point to a Postgres account that may create databases. Each run makes a virtual 
 
 ## License
 
-See `LICENSE`. `rqbit` is a separate program under its own license: `bittorrent/licenses/rqbit-NOTICE.txt`.
+See `LICENSE`. `rqbit` is a separate program under its own license: `extensions/bittorrent/licenses/rqbit-NOTICE.txt`.
