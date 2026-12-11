@@ -10,7 +10,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
@@ -99,6 +100,9 @@ class Engine:
         self._active_lock = threading.Lock()
         self._active_torrents: dict[Any, int] = {}
         self._active_hashes: dict[str, int] = {}
+        self._torrent_locks_guard = threading.Lock()
+        self._torrent_locks: dict[str, list[Any]] = {}
+        self._cleanup_threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------ peer cache
 
@@ -198,21 +202,59 @@ class Engine:
         except TypeError:
             self.gateway.delete(torrent_id)
 
+    @contextmanager
+    def _torrent_lifecycle_lock(self, torrent_id: Any, info_hash: str) -> Iterator[None]:
+        """Ref-counted per-torrent lock serializing register vs delete at the delete boundary."""
+        key = info_hash.casefold() if info_hash else f"id:{torrent_id}"
+        with self._torrent_locks_guard:
+            entry = self._torrent_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._torrent_locks[key] = entry
+            entry[1] += 1
+            lock: threading.Lock = entry[0]
+        try:
+            with lock:
+                yield
+        finally:
+            with self._torrent_locks_guard:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._torrent_locks.get(key) is entry:
+                    del self._torrent_locks[key]
+
+    def _drop_guarded(self, torrent_id: Any, info_hash: str, tag: str) -> None:
+        """Delete rejected release only if no concurrent Play claimed it before the delete boundary."""
+        norm_hash = info_hash.casefold()
+        with self._torrent_lifecycle_lock(torrent_id, norm_hash):
+            with self._active_lock:
+                if self._active_torrents.get(torrent_id, 0) > 0:
+                    return
+                if norm_hash and self._active_hashes.get(norm_hash, 0) > 0:
+                    return
+            if norm_hash and self._in_use(norm_hash):
+                return
+            drop_deadline = time.monotonic() + DROP_TIMEOUT_S
+            try:
+                self._gateway_delete(torrent_id, deadline=drop_deadline)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
+
     def _drop(
         self, torrent_id: Any, info_hash: str, tag: str, *, deadline: float | None = None
     ) -> None:
-        """Remove rejected release from rqbit with a bounded cleanup timeout."""
-        if info_hash and self._in_use(info_hash):
+        """Remove rejected release; detach to background thread if Play deadline has expired."""
+        if deadline is not None and deadline <= time.monotonic():
+            worker = threading.Thread(
+                target=self._drop_guarded,
+                args=(torrent_id, info_hash, tag),
+                daemon=True,
+                name="apertonodo-drop",
+            )
+            self._cleanup_threads = [t for t in self._cleanup_threads if t.is_alive()]
+            self._cleanup_threads.append(worker)
+            worker.start()
             return
-        now = time.monotonic()
-        cap = now + DROP_TIMEOUT_S
-        drop_deadline = min(deadline, cap) if deadline is not None else cap
-        if drop_deadline <= now:
-            return
-        try:
-            self._gateway_delete(torrent_id, deadline=drop_deadline)
-        except Exception as exc:  # noqa: BLE001
-            logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
+        self._drop_guarded(torrent_id, info_hash, tag)
 
     @staticmethod
     def _same_torrent(left: tuple[Any, str] | None, right: tuple[Any, str] | None) -> bool:
@@ -225,7 +267,7 @@ class Engine:
     ) -> bool:
         """Atomically bind torrent to candidate and increment process-wide ownership refcounts."""
         norm_hash = info_hash.casefold()
-        with race["lock"], self._active_lock:
+        with self._torrent_lifecycle_lock(torrent_id, norm_hash), race["lock"], self._active_lock:
             mine["torrent"] = (torrent_id, norm_hash)
             mine["released"] = False
             self._active_torrents[torrent_id] = self._active_torrents.get(torrent_id, 0) + 1

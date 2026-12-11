@@ -2,7 +2,7 @@
 
 [English version](README.md)
 
-Статус: бета, версия `v0.9.2-beta`, как у ядра Apertonodo.
+Статус: бета, версия `v0.9.3-beta`, как у ядра Apertonodo.
 
 Расширения для [Apertonodo](https://github.com/apertono) — личного музыкального сервера, который вы
 ставите у себя (ядро: [github.com/reynikman/apertonodo](https://github.com/reynikman/apertonodo)). Ядро не знает, откуда берётся файл: оно говорит с расширением по HTTP-договору

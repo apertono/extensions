@@ -636,7 +636,15 @@ class RqbitGateway:
             ) as response,
         ):
                 if response.status_code >= 400:
-                    response.read()
+                    err_chunks: list[bytes] = []
+                    err_len = 0
+                    for chunk in response.iter_bytes():
+                        if time.monotonic() >= effective_deadline:
+                            raise httpx.ReadTimeout("deadline exceeded")
+                        if err_len < 4096:
+                            err_chunks.append(chunk[: 4096 - err_len])
+                            err_len += len(err_chunks[-1])
+                    response._content = b"".join(err_chunks)
                     response.raise_for_status()
                 chunks: list[bytes] = []
                 for chunk in response.iter_bytes():

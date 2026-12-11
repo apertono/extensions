@@ -648,3 +648,85 @@ def test_atomic_ownership_prevents_cross_play_delete_and_cancel_skips_mark_faile
     assert res is None
     assert not mutated
     assert not eng.recently_failed(MAGNET)
+
+
+def test_read_range_enforces_wall_clock_deadline_on_slow_http_500_body() -> None:
+    class SlowErrorStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(20):
+                time.sleep(0.05)
+                yield b"torrent initializing..."
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, stream=SlowErrorStream())
+
+    gw = RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler))
+    t0 = time.monotonic()
+    with pytest.raises(httpx.ReadTimeout):
+        gw.read_range(1, 0, start=0, end=1023, timeout=5.0, deadline=t0 + 0.15)
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_expired_deadline_returns_immediately_and_still_cleans_up_torrent(tmp_path: Path) -> None:
+    deleted = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/delete"):
+            time.sleep(0.15)
+            deleted.set()
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    eng = Engine(RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler)), [], tmp_path)
+    race: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    mine: dict[str, Any] = {}
+    eng._register_candidate_torrent(race, mine, 91, "c" * 40)
+
+    t0 = time.monotonic()
+    # Playback deadline already expired: release must return immediately without blocking Play,
+    # yet background cleanup still deletes the rejected torrent.
+    eng._release_candidate_torrent(race, mine, "expired", keep=False, deadline=t0 - 0.1)
+    assert time.monotonic() - t0 < 0.08
+    assert deleted.wait(timeout=2.0)
+
+
+def test_concurrent_play_at_delete_boundary_prevents_drop(tmp_path: Path) -> None:
+    deletes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/delete"):
+            deletes.append(request.url.path)
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    eng = Engine(RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler)), [], tmp_path)
+    race1: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    race2: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    m1: dict[str, Any] = {}
+    m2: dict[str, Any] = {}
+    h = "d" * 40
+
+    # Hold the per-torrent lifecycle lock to simulate Play #2 registering right before _drop_guarded enters.
+    eng._register_candidate_torrent(race1, m1, 92, h)
+    drop_started = threading.Event()
+    orig_drop = eng._drop_guarded
+
+    def wrapped_drop(tid: Any, ih: str, tag: str) -> None:
+        drop_started.set()
+        orig_drop(tid, ih, tag)
+
+    eng._drop_guarded = wrapped_drop  # type: ignore[method-assign]
+    with eng._torrent_lifecycle_lock(92, h):
+        # Play #1 releases (refcount hits 0) and queues _drop_guarded on background thread,
+        # which blocks on the lifecycle lock.
+        eng._release_candidate_torrent(race1, m1, "p1", keep=False, deadline=time.monotonic() - 0.1)
+        assert drop_started.wait(timeout=1.0)
+        # While _drop_guarded is waiting at the boundary, Play #2 acquires ownership of the same torrent.
+        with race2["lock"], eng._active_lock:
+            m2["torrent"] = (92, h)
+            m2["released"] = False
+            eng._active_torrents[92] = eng._active_torrents.get(92, 0) + 1
+            eng._active_hashes[h] = eng._active_hashes.get(h, 0) + 1
+    for t in list(eng._cleanup_threads):
+        t.join(timeout=2.0)
+    assert deletes == []
