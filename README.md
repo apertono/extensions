@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md)
 
-Status: beta, version `v0.9.4-beta`, the same as the Apertonodo core.
+Status: beta, version `v0.9.5-beta`, the same as the Apertonodo core.
 
 Extensions for [Apertonodo](https://github.com/apertono), a private self-hosted music server (core: [github.com/reynikman/apertonodo](https://github.com/reynikman/apertonodo)). The core
 knows nothing about where a file comes from; it talks to extensions over the HTTP contract in

@@ -103,6 +103,7 @@ class Engine:
         self._torrent_locks_guard = threading.Lock()
         self._torrent_locks: dict[str, list[Any]] = {}
         self._pending_drops: set[tuple[Any, str]] = set()
+        self._recheck_drops: set[tuple[Any, str]] = set()
         self._drop_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="apertonodo-drop")
 
     # ------------------------------------------------------------ peer cache
@@ -224,26 +225,33 @@ class Engine:
                     del self._torrent_locks[key]
 
     def _drop_guarded(self, torrent_id: Any, info_hash: str, tag: str) -> None:
-        """Delete rejected release only if no concurrent Play claimed it before the delete boundary."""
+        """Delete rejected release; atomically re-check if another _drop arrived while finishing."""
         norm_hash = info_hash.casefold()
         dedup_key = (torrent_id, norm_hash)
         try:
-            with self._torrent_lifecycle_lock(torrent_id, norm_hash):
+            while True:
+                with self._torrent_lifecycle_lock(torrent_id, norm_hash):
+                    with self._active_lock:
+                        self._recheck_drops.discard(dedup_key)
+                        held = self._active_torrents.get(torrent_id, 0) > 0 or (
+                            bool(norm_hash) and self._active_hashes.get(norm_hash, 0) > 0
+                        )
+                    if not held and not (norm_hash and self._in_use(norm_hash)):
+                        drop_deadline = time.monotonic() + DROP_TIMEOUT_S
+                        try:
+                            self._gateway_delete(torrent_id, deadline=drop_deadline)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
                 with self._active_lock:
-                    if self._active_torrents.get(torrent_id, 0) > 0:
-                        return
-                    if norm_hash and self._active_hashes.get(norm_hash, 0) > 0:
-                        return
-                if norm_hash and self._in_use(norm_hash):
+                    if dedup_key in self._recheck_drops:
+                        continue
+                    self._pending_drops.discard(dedup_key)
                     return
-                drop_deadline = time.monotonic() + DROP_TIMEOUT_S
-                try:
-                    self._gateway_delete(torrent_id, deadline=drop_deadline)
-                except Exception as exc:  # noqa: BLE001
-                    logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
-        finally:
+        except BaseException:
             with self._active_lock:
+                self._recheck_drops.discard(dedup_key)
                 self._pending_drops.discard(dedup_key)
+            raise
 
     def _drop(
         self, torrent_id: Any, info_hash: str, tag: str, *, deadline: float | None = None
@@ -254,6 +262,7 @@ class Engine:
         dedup_key = (torrent_id, norm_hash)
         with self._active_lock:
             if dedup_key in self._pending_drops:
+                self._recheck_drops.add(dedup_key)
                 return
             self._pending_drops.add(dedup_key)
         self._drop_pool.submit(self._drop_guarded, torrent_id, norm_hash, tag)

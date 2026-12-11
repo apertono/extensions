@@ -748,3 +748,64 @@ def test_concurrent_play_at_delete_boundary_and_busy_lock_nonblocking(tmp_path: 
         assert time.monotonic() - t0 < 0.1
     assert delete_done.wait(timeout=2.0)
     assert deletes == ["/torrents/92/delete"]
+
+
+def test_drop_recheck_never_loses_final_cleanup_after_worker_observes_active_owner(tmp_path: Path) -> None:
+    """Deterministic event-driven proof (no sleep): if the last active owner releases and calls _drop()
+    in the exact window after a worker saw it held and exited the lifecycle lock, the worker loops
+    via _recheck_drops and executes exactly one DELETE."""
+    deletes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/delete"):
+            deletes.append(request.url.path)
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    eng = Engine(RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler)), [], tmp_path)
+    race1: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    race2: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    m1: dict[str, Any] = {}
+    m2: dict[str, Any] = {}
+    h = "e" * 40
+
+    first_exit_paused = threading.Event()
+    resume_first_exit = threading.Event()
+    lock_calls = 0
+    orig_lock = eng._torrent_lifecycle_lock
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def instrumented_lock(tid: Any, ih: str):
+        nonlocal lock_calls
+        lock_calls += 1
+        call_no = lock_calls
+        with orig_lock(tid, ih):
+            yield
+        # Call #3 is worker #1 exiting the lifecycle lock after seeing Play #2 still active.
+        if call_no == 3:
+            first_exit_paused.set()
+            assert resume_first_exit.wait(timeout=3.0)
+
+    eng._torrent_lifecycle_lock = instrumented_lock  # type: ignore[method-assign]
+
+    # Call #1 and #2: real registrations by Play #1 and Play #2.
+    eng._register_candidate_torrent(race1, m1, 93, h)
+    eng._register_candidate_torrent(race2, m2, 93, h)
+    # Trigger worker while Play #2 still holds the torrent; worker runs call #3, sees held=True,
+    # exits lifecycle lock, and pauses right before the final _active_lock check.
+    eng._drop(93, h, "race-w1")
+    assert first_exit_paused.wait(timeout=3.0)
+
+    # While worker #1 is paused before discarding _pending_drops, Play #1 and Play #2 release
+    # and the final release calls _drop() (recorded into _recheck_drops).
+    eng._release_candidate_torrent(race1, m1, "p1", keep=False, deadline=time.monotonic() + 5.0)
+    eng._release_candidate_torrent(race2, m2, "p2", keep=False, deadline=time.monotonic() + 5.0)
+
+    # Resume worker #1 -> must detect _recheck_drops, re-enter lifecycle lock, and DELETE exactly once.
+    resume_first_exit.set()
+    eng._drop_pool.shutdown(wait=True)
+    assert deletes == ["/torrents/93/delete"]
+    assert eng._pending_drops == set()
+    assert eng._recheck_drops == set()
