@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -93,6 +94,8 @@ def parse_public_peers(raw: Any, *, limit: int = MAX_SEEN_PEERS) -> list[str]:
             if text.count(":") != 1:
                 continue
             host, port_str = text.split(":", 1)
+        if "%" in host:
+            continue
         try:
             port = int(port_str)
             if not (1 <= port <= 65535):
@@ -112,8 +115,27 @@ def parse_public_peers(raw: Any, *, limit: int = MAX_SEEN_PEERS) -> list[str]:
     return out
 
 
-def _is_initializing_http_error(exc: httpx.HTTPStatusError) -> bool:
-    return exc.response.status_code == 500 and "initializing" in (exc.response.text or "").casefold()
+_RQBIT_INIT_MARKERS = (
+    "torrent is not live",
+    "torrent initializing",
+    "torrent is initializing",
+    "can't update initializing torrent",
+    "initializing torrent",
+)
+
+
+def is_initializing_http_error(exc: httpx.HTTPStatusError) -> bool:
+    if exc.response.status_code != 500:
+        return False
+    body = (exc.response.text or "").casefold()
+    return any(marker in body for marker in _RQBIT_INIT_MARKERS)
+
+
+def _is_initializing_response(response: httpx.Response) -> bool:
+    if response.status_code != 500:
+        return False
+    body = (response.text or "").casefold()
+    return any(marker in body for marker in _RQBIT_INIT_MARKERS)
 
 
 class RqbitGateway:
@@ -134,23 +156,37 @@ class RqbitGateway:
         self._transport = transport
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, transport=transport)
         self._selection_locks_guard = threading.Lock()
-        self._selection_locks: dict[str, threading.Lock] = {}
+        self._selection_locks: dict[str, list[Any]] = {}
 
     def close(self) -> None:
         self._client.close()
 
-    def _lock_for(self, key: str) -> threading.Lock:
+    @contextmanager
+    def _file_lock(self, key: str, *, deadline: float | None = None) -> Iterator[None]:
         with self._selection_locks_guard:
-            lock = self._selection_locks.get(key)
-            if lock is None:
-                if len(self._selection_locks) >= 2048:
-                    # Drop unlocked entries if the map ever grows large.
-                    self._selection_locks = {
-                        k: v for k, v in self._selection_locks.items() if v.locked()
-                    }
-                lock = threading.Lock()
-                self._selection_locks[key] = lock
-            return lock
+            entry = self._selection_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._selection_locks[key] = entry
+            entry[1] += 1
+            lock: threading.Lock = entry[0]
+        acquired = False
+        try:
+            if deadline is not None:
+                wait_s = deadline - time.monotonic()
+                if wait_s <= 0 or not lock.acquire(timeout=wait_s):
+                    raise httpx.ReadTimeout("deadline exceeded waiting for selection lock")
+            else:
+                lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            with self._selection_locks_guard:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._selection_locks.get(key) is entry:
+                    del self._selection_locks[key]
 
     def _timeout_for(self, deadline: float | None, *, cap: float | None = None) -> float:
         """Compute bounded httpx timeout from an optional monotonic deadline.
@@ -259,14 +295,7 @@ class RqbitGateway:
         and overwrite each other's file. Skips POST when the target file is already included.
         """
         key = (lock_key or f"id:{torrent_id}").casefold()
-        lock = self._lock_for(key)
-        if deadline is not None:
-            wait_s = deadline - time.monotonic()
-            if wait_s <= 0 or not lock.acquire(timeout=wait_s):
-                raise httpx.ReadTimeout("deadline exceeded waiting for selection lock")
-        else:
-            lock.acquire()
-        try:
+        with self._file_lock(key, deadline=deadline):
             target = int(only_file)
             limit_at = deadline if deadline is not None else time.monotonic() + self._timeout
             while True:
@@ -297,11 +326,9 @@ class RqbitGateway:
                     return
                 except httpx.HTTPStatusError as exc:
                     rem = limit_at - time.monotonic()
-                    if not _is_initializing_http_error(exc) or rem <= 0.05:
+                    if not is_initializing_http_error(exc) or rem <= 0.05:
                         raise
                     time.sleep(min(_ENSURE_INIT_SLEEP_S, rem))
-        finally:
-            lock.release()
 
     def list_torrents(self) -> list[dict]:
         """All releases at once with `stats`: how many bytes each currently holds on disk."""
@@ -309,9 +336,12 @@ class RqbitGateway:
         response.raise_for_status()
         return list(response.json().get("torrents") or [])
 
-    def delete(self, torrent_id: int | str) -> None:
+    def delete(self, torrent_id: int | str, *, deadline: float | None = None) -> None:
         """Forget torrent and delete its files from disk."""
-        response = self._client.post(f"/torrents/{torrent_id}/delete")
+        response = self._client.post(
+            f"/torrents/{torrent_id}/delete",
+            timeout=self._timeout_for(deadline, cap=5.0),
+        )
         response.raise_for_status()
 
     def stats(self, torrent_id: int | str, *, deadline: float | None = None) -> dict:
@@ -344,20 +374,37 @@ class RqbitGateway:
             return None
 
     def add_peers(
-        self, torrent_id: int | str, peers: list[str], *, deadline: float | None = None
+        self,
+        torrent_id: int | str,
+        peers: list[str],
+        *,
+        deadline: float | None = None,
+        retry_on_init: bool = False,
     ) -> None:
         if not peers:
             return
-        response = self._client.post(
-            f"/torrents/{torrent_id}/add_peers",
-            content="\n".join(peers).encode(),
-            timeout=self._timeout_for(deadline),
+        payload = "\n".join(peers).encode()
+        retry_until = (
+            min(deadline, time.monotonic() + 2.0)
+            if deadline is not None
+            else time.monotonic() + 2.0
         )
-        # rqbit 9.0.1 returns HTTP 500 ("torrent is not live") for add_peers while initializing;
-        # initial_peers were already passed in POST /torrents, so treat this as a benign no-op.
-        if response.status_code == 500 and "not live" in (response.text or "").casefold():
+        while True:
+            response = self._client.post(
+                f"/torrents/{torrent_id}/add_peers",
+                content=payload,
+                timeout=self._timeout_for(deadline),
+            )
+            if _is_initializing_response(response):
+                if not retry_on_init:
+                    return
+                rem = retry_until - time.monotonic()
+                if rem <= 0.05:
+                    return
+                time.sleep(min(_ENSURE_INIT_SLEEP_S, rem))
+                continue
+            response.raise_for_status()
             return
-        response.raise_for_status()
 
     def held(self, info_hash: str, *, deadline: float | None = None) -> dict[str, Any] | None:
         """A release that is already held in rqbit: its number and file list - without going to the network.
@@ -425,7 +472,7 @@ class RqbitGateway:
                 self._ensure_included(
                     found["id"], only_file, lock_key=info_hash, deadline=deadline
                 )
-            self.add_peers(found["id"], peers or [], deadline=deadline)
+            self.add_peers(found["id"], peers or [], deadline=deadline, retry_on_init=True)
             return found
         params: dict[str, str] = {"overwrite": "true"}
         if only_file is not None:
@@ -457,7 +504,9 @@ class RqbitGateway:
                         self._ensure_included(
                             recovered["id"], only_file, lock_key=info_hash, deadline=deadline
                         )
-                    self.add_peers(recovered["id"], peers or [], deadline=deadline)
+                    self.add_peers(
+                        recovered["id"], peers or [], deadline=deadline, retry_on_init=True
+                    )
                     return recovered
             raise
         details = payload.get("details") or {}
@@ -567,15 +616,34 @@ class RqbitGateway:
         start: int,
         end: int,
         timeout: float = 20.0,
+        deadline: float | None = None,
     ) -> bytes:
+        effective_deadline = (
+            min(deadline, time.monotonic() + timeout)
+            if deadline is not None
+            else time.monotonic() + timeout
+        )
+        rem = effective_deadline - time.monotonic()
+        if rem <= 0:
+            raise httpx.ReadTimeout("deadline exceeded")
         headers = {"Range": f"bytes={start}-{end}"}
-        with httpx.Client(timeout=timeout, transport=self._transport) as client:
-            response = client.get(
+        with (
+            httpx.Client(timeout=rem, transport=self._transport) as client,
+            client.stream(
+                "GET",
                 f"{self.base_url}/torrents/{torrent_id}/stream/{file_index}",
                 headers=headers,
-            )
-            response.raise_for_status()
-            return response.content
+            ) as response,
+        ):
+                if response.status_code >= 400:
+                    response.read()
+                    response.raise_for_status()
+                chunks: list[bytes] = []
+                for chunk in response.iter_bytes():
+                    if time.monotonic() >= effective_deadline:
+                        raise httpx.ReadTimeout("deadline exceeded")
+                    chunks.append(chunk)
+                return b"".join(chunks)
 
     def _open(
         self,

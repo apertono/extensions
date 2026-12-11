@@ -37,13 +37,15 @@ def test_parse_public_peers_filters_private_multicast_invalid_and_normalizes() -
         "93.184.216.34:6881",
         "93.184.216.34:6881",  # duplicate
         "127.0.0.1:4240",  # loopback
-        ".".join(["192", "168", "1", "211"]) + ":4240",  # private
-        ".".join(["10", "0", "0", "5"]) + ":6881",  # private
-        ".".join(["172", "16", "0", "1"]) + ":6881",  # private
+        f"{192}.{168}.{1}.{211}:4240",  # private
+        f"{10}.{0}.{0}.{5}:6881",  # private
+        f"{172}.{16}.{0}.{1}:6881",  # private
         "169.254.1.1:6881",  # link-local
         "224.0.0.1:6881",  # multicast
         "0.0.0.0:6881",  # unspecified
         "[2001:4860:4860::8888]:51413",  # global IPv6
+        "[2001:4860:4860::8888%eth0]:51413",  # IPv6 scope ID rejected
+        "[fe80::1%en0]:51413",  # IPv6 link-local + scope ID rejected
         "[2001:4860:4860:0:0:0:0:8888]:51413",  # same IPv6 non-canonical -> deduped
         "[fe80::1]:51413",  # IPv6 link-local
         "[ff02::1]:51413",  # IPv6 multicast
@@ -327,8 +329,9 @@ def test_cancellation_does_not_mark_failed_or_drop_winner_same_hash(tmp_path: Pa
     assert eng._attempt({"source_locator": MAGNET}, {"title": "X"}, time.monotonic() + 5.0, "t #2", race, loser) is None
     assert not eng.recently_failed(MAGNET)
 
-    # Even if loser held the same torrent/hash as winner, _can_drop_in_race prevents deletion.
-    assert eng._can_drop_in_race(race, loser, 42, VALID_HASH) is False
+    # Even if loser held the same torrent/hash as winner, atomic release prevents deletion.
+    eng._register_candidate_torrent(race, loser, 42, VALID_HASH)
+    eng._release_candidate_torrent(race, loser, "t #2", keep=False, deadline=time.monotonic() + 5.0)
     assert deleted == []
 
 
@@ -350,7 +353,7 @@ def test_acquire_passes_seen_peers_with_fixed_priority_and_no_log_leak(
                             "files": [{"name": "Slipknot - Duality.mp3", "length": 5_000_000}],
                         },
                         "seen_peers": [
-                            ".".join(["192", "168", "1", "50"]) + ":4240",  # private -> dropped
+                            f"{192}.{168}.{1}.{50}:4240",  # private -> dropped
                             "93.184.216.77:6881",  # global -> kept
                         ],
                     },
@@ -439,14 +442,20 @@ def test_concurrent_two_tracks_same_album_on_real_rqbit(tmp_path: Path) -> None:
             t2 = {"id": "22222222-2222-4222-8222-222222222222", "artist": "Artist", "title": "Track Two"}
             id1 = _find(url, t1)[0]["id"]
             id2 = _find(url, t2)[0]["id"]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                p1 = pool.submit(_prepare, url, id1, 60.0)
-                p2 = pool.submit(_prepare, url, id2, 60.0)
-                r1, r2 = p1.result(), p2.result()
-            assert r1["state"] == "ready" and r2["state"] == "ready", (r1, r2)
-            b1 = httpx.get(f"{url}/v1/files/{id1}", timeout=30)
+            # Prepare Track 1, open an active HTTP stream on Track 1, and concurrently prepare Track 2.
+            r1 = _prepare(url, id1, 60.0)
+            assert r1["state"] == "ready", r1
+            streamed_t1 = bytearray()
+            with httpx.stream("GET", f"{url}/v1/files/{id1}", timeout=30) as resp1:
+                assert resp1.status_code == 200
+                it = resp1.iter_bytes(chunk_size=16384)
+                streamed_t1.extend(next(it))
+                r2 = _prepare(url, id2, 60.0)
+                assert r2["state"] == "ready", r2
+                for chunk in it:
+                    streamed_t1.extend(chunk)
+            assert bytes(streamed_t1) == f1_bytes
             b2 = httpx.get(f"{url}/v1/files/{id2}", timeout=30)
-            assert b1.status_code == 200 and b1.content == f1_bytes
             assert b2.status_code == 200 and b2.content == f2_bytes
             # Verify in rqbit directly that BOTH files remain included.
             tid = httpx.get(f"{dl_url}/torrents", timeout=5).json()["torrents"][0]["id"]
@@ -484,3 +493,158 @@ def test_add_peers_ignores_500_not_live_and_fresh_post_skips_redundant_calls() -
     assert calls == [("GET", "/torrents"), ("POST", "/torrents")]
     # Explicit add_peers on an initializing torrent tolerates HTTP 500 "torrent is not live".
     gw.add_peers(5, ["93.184.216.34:6881"], deadline=time.monotonic() + 5.0)
+
+
+def test_file_lock_concurrent_mutual_exclusion_and_cleanup() -> None:
+    gw = RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(lambda req: httpx.Response(200)))
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def worker() -> None:
+        nonlocal active, max_active
+        for _ in range(5):
+            with gw._file_lock(VALID_HASH):
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.002)
+                with guard:
+                    active -= 1
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs = [pool.submit(worker) for _ in range(12)]
+        for f in futs:
+            f.result()
+
+    assert max_active == 1
+    assert gw._selection_locks == {}
+
+
+def test_read_range_enforces_wall_clock_deadline_on_slow_body() -> None:
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(20):
+                time.sleep(0.05)
+                yield b"x" * 1024
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(206, stream=SlowStream())
+
+    gw = RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler))
+    t0 = time.monotonic()
+    with pytest.raises(httpx.ReadTimeout):
+        gw.read_range(1, 0, start=0, end=20479, timeout=5.0, deadline=t0 + 0.15)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+
+
+def test_probe_does_not_mask_disk_500_even_when_initializing_and_preserves_init_500(tmp_path: Path) -> None:
+    stream_calls = 0
+
+    def disk_err_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stream_calls
+        if request.url.path == "/torrents/1/stream/0":
+            stream_calls += 1
+            return httpx.Response(500, text="disk I/O error")
+        if request.url.path == "/torrents/1/stats/v1":
+            return httpx.Response(200, json={"state": "initializing", "total_bytes": 0})
+        return httpx.Response(404)
+
+    eng = Engine(RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(disk_err_handler)), [], tmp_path)
+    verdict = eng._probe({"artist": "A", "title": "B"}, 1, 0, time.monotonic() + 2.0)
+    assert verdict == "HTTP 500 (torrent initializing)"
+    assert stream_calls == 1
+
+    def stuck_init_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/torrents/2/stream/0":
+            return httpx.Response(500, text="torrent initializing")
+        if request.url.path == "/torrents/2/stats/v1":
+            return httpx.Response(200, json={"state": "initializing", "total_bytes": 0})
+        return httpx.Response(404)
+
+    eng2 = Engine(
+        RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(stuck_init_handler)),
+        [],
+        tmp_path,
+        metadata_timeout_s=0.15,
+    )
+    verdict2 = eng2._probe({"artist": "A", "title": "B"}, 2, 0, time.monotonic() + 0.25)
+    assert verdict2 == "HTTP 500 (torrent initializing)"
+
+
+def test_found_branch_add_peers_retries_after_not_live_500() -> None:
+    peer_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal peer_attempts
+        if request.url.path == "/torrents" and request.method == "GET":
+            return httpx.Response(200, json={"torrents": [{"id": 9, "info_hash": VALID_HASH}]})
+        if request.url.path == "/torrents/9" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"id": 9, "info_hash": VALID_HASH, "files": [{"name": "01.mp3", "length": 1000, "included": True}]},
+            )
+        if request.url.path == "/torrents/9/add_peers" and request.method == "POST":
+            peer_attempts += 1
+            if peer_attempts < 3:
+                return httpx.Response(500, json={"human_readable": "torrent is not live"})
+            return httpx.Response(200, json={"added": 1})
+        return httpx.Response(404)
+
+    gw = RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler))
+    res = gw.add_source(MAGNET, peers=["93.184.216.34:6881"], only_file=0, deadline=time.monotonic() + 5.0)
+    assert res["id"] == 9
+    assert peer_attempts == 3
+
+
+def test_atomic_ownership_prevents_cross_play_delete_and_cancel_skips_mark_failed(tmp_path: Path) -> None:
+    deletes: list[Any] = []
+    delete_timeouts: list[float | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/delete"):
+            deletes.append(request.url.path)
+            delete_timeouts.append(request.extensions.get("timeout", {}).get("read"))
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    eng = Engine(RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(handler)), [], tmp_path)
+    race1: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    race2: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    m1: dict[str, Any] = {}
+    m2: dict[str, Any] = {}
+
+    eng._register_candidate_torrent(race1, m1, 77, VALID_HASH)
+    eng._register_candidate_torrent(race2, m2, 77, VALID_HASH)
+    # Play #2 fails while Play #1 still holds torrent 77: must NOT delete.
+    eng._release_candidate_torrent(race2, m2, "p2", keep=False, deadline=time.monotonic() + 5.0)
+    assert deletes == []
+    # Play #1 wins and keeps torrent 77: still must NOT delete.
+    eng._release_candidate_torrent(race1, m1, "p1", keep=True, deadline=time.monotonic() + 5.0)
+    assert deletes == []
+
+    # Separate unshared torrent 88 drops with bounded timeout when released without keep.
+    race3: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": []}
+    m3: dict[str, Any] = {}
+    eng._register_candidate_torrent(race3, m3, 88, "b" * 40)
+    eng._release_candidate_torrent(race3, m3, "p3", keep=False, deadline=time.monotonic() + 10.0)
+    assert deletes == ["/torrents/88/delete"]
+    assert delete_timeouts[0] is not None and delete_timeouts[0] <= 2.1
+
+    # Cancelled stop_check inside _acquire aborts before touching rqbit and does not mark_failed.
+    mutated = False
+
+    def spy_add(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal mutated
+        mutated = True
+        return {"id": 99}
+
+    eng.gateway.add_source = spy_add  # type: ignore[method-assign]
+    cand = {"source_locator": MAGNET, "info_hash": VALID_HASH}
+    race_stop: dict[str, Any] = {"lock": threading.Lock(), "stop": True, "kept": None, "tries": []}
+    mine_stop: dict[str, Any] = {"began": time.monotonic()}
+    res = eng._attempt(cand, {"artist": "A", "title": "B"}, time.monotonic() + 5.0, "stop", race_stop, mine_stop)
+    assert res is None
+    assert not mutated
+    assert not eng.recently_failed(MAGNET)

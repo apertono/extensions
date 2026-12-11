@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md)
 
-Status: beta, version `v0.9.1-beta`, the same as the Apertonodo core.
+Status: beta, version `v0.9.2-beta`, the same as the Apertonodo core.
 
 Extensions for [Apertonodo](https://github.com/apertono), a private self-hosted music server (core: [github.com/reynikman/apertonodo](https://github.com/reynikman/apertonodo)). The core
 knows nothing about where a file comes from; it talks to extensions over the HTTP contract in
@@ -59,7 +59,7 @@ BitTorrent (`bittorrent_ext`):
 | `RQBIT_OUTPUT` | Folder where `rqbit` writes (the same folder must be visible to the extension) | `$EXT_DATA_DIR/rqbit` |
 | `RQBIT_DATA_ROOT`, `RQBIT_DATA_MOUNT` | The data path as `rqbit` sees it and as the extension sees it | `/data`, `/data/rqbit` |
 | `RQBIT_PEER` | Optional fixed peer, for tests | none |
-| `RQBIT_HTTP_PROXY` | Optional HTTP/HTTPS proxy passed as `HTTP_PROXY`/`HTTPS_PROXY` to `rqbit` (used by `rqbit`'s HTTP clients, including HTTP trackers; P2P peer TCP/UDP and DHT traffic stays direct; if the proxy is unreachable, `rqbit` HTTP API stays up and discovery falls back to DHT/known peers) | none |
+| `RQBIT_HTTP_PROXY` | Optional HTTP/HTTPS proxy passed as `HTTP_PROXY`/`HTTPS_PROXY` to `rqbit` (used by `rqbit`'s HTTP clients, including HTTP trackers; P2P peer TCP/UDP and DHT traffic stays direct; if the proxy is unreachable, `rqbit` HTTP API stays up while HTTP tracker announces fail until connectivity returns) | none |
 | `RQBIT_NO_PROXY` | Comma-separated hostnames bypassed by `rqbit` HTTP proxy | `localhost,127.0.0.1,rqbit,bittorrent,books,rutracker,api,postgres` |
 | `INDEX_URLS` | Comma-separated release indexes (for example the RuTracker extension) | none |
 | `TORZNAB_URL`, `TORZNAB_APIKEY`, `TORZNAB_TIMEOUT_S` | Optional fallback Torznab indexer | none, none, `6` |
