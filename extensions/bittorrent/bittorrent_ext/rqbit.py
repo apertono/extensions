@@ -644,6 +644,8 @@ class RqbitGateway:
                         if err_len < 4096:
                             err_chunks.append(chunk[: 4096 - err_len])
                             err_len += len(err_chunks[-1])
+                        if err_len >= 4096:
+                            break
                     response._content = b"".join(err_chunks)
                     response.raise_for_status()
                 chunks: list[bytes] = []

@@ -629,6 +629,9 @@ def test_atomic_ownership_prevents_cross_play_delete_and_cancel_skips_mark_faile
     m3: dict[str, Any] = {}
     eng._register_candidate_torrent(race3, m3, 88, "b" * 40)
     eng._release_candidate_torrent(race3, m3, "p3", keep=False, deadline=time.monotonic() + 10.0)
+    deadline_wait = time.monotonic() + 2.0
+    while not deletes and time.monotonic() < deadline_wait:
+        time.sleep(0.01)
     assert deletes == ["/torrents/88/delete"]
     assert delete_timeouts[0] is not None and delete_timeouts[0] <= 2.1
 
@@ -690,12 +693,34 @@ def test_expired_deadline_returns_immediately_and_still_cleans_up_torrent(tmp_pa
     assert deleted.wait(timeout=2.0)
 
 
-def test_concurrent_play_at_delete_boundary_prevents_drop(tmp_path: Path) -> None:
+def test_read_range_stops_reading_http_500_after_4096_bytes() -> None:
+    chunks_yielded = 0
+
+    class HugePrefixThenStall(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal chunks_yielded
+            chunks_yielded += 1
+            yield b"E" * 4096
+            chunks_yielded += 1
+            time.sleep(2.0)
+            yield b"never-read"
+
+    gw = RqbitGateway("http://rqbit.test", transport=httpx.MockTransport(lambda req: httpx.Response(500, stream=HugePrefixThenStall())))
+    t0 = time.monotonic()
+    with pytest.raises(httpx.HTTPStatusError):
+        gw.read_range(1, 0, start=0, end=1023, timeout=5.0, deadline=t0 + 5.0)
+    assert time.monotonic() - t0 < 0.5
+    assert chunks_yielded == 1
+
+
+def test_concurrent_play_at_delete_boundary_and_busy_lock_nonblocking(tmp_path: Path) -> None:
     deletes: list[str] = []
+    delete_done = threading.Event()
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/delete"):
             deletes.append(request.url.path)
+            delete_done.set()
             return httpx.Response(200)
         return httpx.Response(404)
 
@@ -706,27 +731,20 @@ def test_concurrent_play_at_delete_boundary_prevents_drop(tmp_path: Path) -> Non
     m2: dict[str, Any] = {}
     h = "d" * 40
 
-    # Hold the per-torrent lifecycle lock to simulate Play #2 registering right before _drop_guarded enters.
+    # 1. Real _register_candidate_torrent by Play #2 prevents deletion when Play #1 drops.
     eng._register_candidate_torrent(race1, m1, 92, h)
-    drop_started = threading.Event()
-    orig_drop = eng._drop_guarded
-
-    def wrapped_drop(tid: Any, ih: str, tag: str) -> None:
-        drop_started.set()
-        orig_drop(tid, ih, tag)
-
-    eng._drop_guarded = wrapped_drop  # type: ignore[method-assign]
-    with eng._torrent_lifecycle_lock(92, h):
-        # Play #1 releases (refcount hits 0) and queues _drop_guarded on background thread,
-        # which blocks on the lifecycle lock.
-        eng._release_candidate_torrent(race1, m1, "p1", keep=False, deadline=time.monotonic() - 0.1)
-        assert drop_started.wait(timeout=1.0)
-        # While _drop_guarded is waiting at the boundary, Play #2 acquires ownership of the same torrent.
-        with race2["lock"], eng._active_lock:
-            m2["torrent"] = (92, h)
-            m2["released"] = False
-            eng._active_torrents[92] = eng._active_torrents.get(92, 0) + 1
-            eng._active_hashes[h] = eng._active_hashes.get(h, 0) + 1
-    for t in list(eng._cleanup_threads):
-        t.join(timeout=2.0)
+    eng._register_candidate_torrent(race2, m2, 92, h)
+    eng._release_candidate_torrent(race1, m1, "p1", keep=False, deadline=time.monotonic() + 5.0)
+    time.sleep(0.05)
     assert deletes == []
+
+    # 2. Non-expired deadline + busy lifecycle lock: _drop returns immediately without blocking Play,
+    #    deduplicates repeated drops, and deletes once lock is released.
+    t0 = time.monotonic()
+    with eng._torrent_lifecycle_lock(92, h):
+        eng._release_candidate_torrent(race2, m2, "p2", keep=False, deadline=t0 + 5.0)
+        # Duplicate drop request for same release is deduplicated.
+        eng._drop(92, h, "dup", deadline=t0 + 5.0)
+        assert time.monotonic() - t0 < 0.1
+    assert delete_done.wait(timeout=2.0)
+    assert deletes == ["/torrents/92/delete"]

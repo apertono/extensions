@@ -102,7 +102,8 @@ class Engine:
         self._active_hashes: dict[str, int] = {}
         self._torrent_locks_guard = threading.Lock()
         self._torrent_locks: dict[str, list[Any]] = {}
-        self._cleanup_threads: list[threading.Thread] = []
+        self._pending_drops: set[tuple[Any, str]] = set()
+        self._drop_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="apertonodo-drop")
 
     # ------------------------------------------------------------ peer cache
 
@@ -225,36 +226,37 @@ class Engine:
     def _drop_guarded(self, torrent_id: Any, info_hash: str, tag: str) -> None:
         """Delete rejected release only if no concurrent Play claimed it before the delete boundary."""
         norm_hash = info_hash.casefold()
-        with self._torrent_lifecycle_lock(torrent_id, norm_hash):
+        dedup_key = (torrent_id, norm_hash)
+        try:
+            with self._torrent_lifecycle_lock(torrent_id, norm_hash):
+                with self._active_lock:
+                    if self._active_torrents.get(torrent_id, 0) > 0:
+                        return
+                    if norm_hash and self._active_hashes.get(norm_hash, 0) > 0:
+                        return
+                if norm_hash and self._in_use(norm_hash):
+                    return
+                drop_deadline = time.monotonic() + DROP_TIMEOUT_S
+                try:
+                    self._gateway_delete(torrent_id, deadline=drop_deadline)
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
+        finally:
             with self._active_lock:
-                if self._active_torrents.get(torrent_id, 0) > 0:
-                    return
-                if norm_hash and self._active_hashes.get(norm_hash, 0) > 0:
-                    return
-            if norm_hash and self._in_use(norm_hash):
-                return
-            drop_deadline = time.monotonic() + DROP_TIMEOUT_S
-            try:
-                self._gateway_delete(torrent_id, deadline=drop_deadline)
-            except Exception as exc:  # noqa: BLE001
-                logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
+                self._pending_drops.discard(dedup_key)
 
     def _drop(
         self, torrent_id: Any, info_hash: str, tag: str, *, deadline: float | None = None
     ) -> None:
-        """Remove rejected release; detach to background thread if Play deadline has expired."""
-        if deadline is not None and deadline <= time.monotonic():
-            worker = threading.Thread(
-                target=self._drop_guarded,
-                args=(torrent_id, info_hash, tag),
-                daemon=True,
-                name="apertonodo-drop",
-            )
-            self._cleanup_threads = [t for t in self._cleanup_threads if t.is_alive()]
-            self._cleanup_threads.append(worker)
-            worker.start()
-            return
-        self._drop_guarded(torrent_id, info_hash, tag)
+        """Schedule bounded, deduplicated cleanup without blocking the caller's Play deadline."""
+        del deadline
+        norm_hash = info_hash.casefold()
+        dedup_key = (torrent_id, norm_hash)
+        with self._active_lock:
+            if dedup_key in self._pending_drops:
+                return
+            self._pending_drops.add(dedup_key)
+        self._drop_pool.submit(self._drop_guarded, torrent_id, norm_hash, tag)
 
     @staticmethod
     def _same_torrent(left: tuple[Any, str] | None, right: tuple[Any, str] | None) -> bool:
