@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from bittorrent_ext.adapters import resolve_locator, sanitize_magnet
 from bittorrent_ext.matching import choose_audio_file, other_version, tags_contradict, why_no_audio_file
 from bittorrent_ext.media import file_tags
 from bittorrent_ext.resolver import SourceResolver
-from bittorrent_ext.rqbit import RqbitGateway, magnet_info_hash
+from bittorrent_ext.rqbit import MAX_SEEN_PEERS, READ_TIMEOUT_S, RqbitGateway, magnet_info_hash
 from bittorrent_ext.swarm import snapshot
 
 logger = logging.getLogger("bittorrent_ext")
@@ -32,8 +33,14 @@ RESOLVE_TIMEOUT_S = 10.0
 LIST_TIMEOUT_S = 20.0
 MIN_STEP_S = 2.0
 FAILED_SOURCE_TTL_S = 600.0
-METADATA_TIMEOUT_S = 4.0
+METADATA_TIMEOUT_S = 8.0
 PLAYBACK_BUDGET_S = 50.0
+READY_STATES = frozenset({"live"})
+PEER_CACHE_TTL_S = 300.0
+PEER_CACHE_MAX = 512
+INIT_PROBE_MAX_RETRIES = 4
+INIT_PROBE_WAIT_CAP_S = 4.0
+INIT_PROBE_SLEEP_S = 0.2
 
 
 class AcquireFailed(Exception):
@@ -74,6 +81,55 @@ class Engine:
         self._in_use = in_use or (lambda info_hash: False)
         self.failed_sources: dict[str, float] = {}
         self.files_by_hash: dict[str, list[dict[str, Any]]] = {}
+        self._peers_lock = threading.Lock()
+        self.peers_by_hash: dict[str, tuple[float, list[str]]] = {}
+
+    # ------------------------------------------------------------ peer cache
+
+    def _remember_peers(self, info_hash: str, peers: list[str]) -> None:
+        """Store normalized public peers discovered during `list_only` under a bounded TTL cache."""
+        key = info_hash.casefold()
+        if not key or not peers:
+            return
+        now = time.monotonic()
+        with self._peers_lock:
+            self.peers_by_hash[key] = (now, list(peers[:MAX_SEEN_PEERS]))
+            if len(self.peers_by_hash) > PEER_CACHE_MAX:
+                expired = [k for k, (ts, _) in self.peers_by_hash.items() if now - ts > PEER_CACHE_TTL_S]
+                for k in expired:
+                    self.peers_by_hash.pop(k, None)
+                while len(self.peers_by_hash) > PEER_CACHE_MAX:
+                    oldest = min(self.peers_by_hash, key=lambda k: self.peers_by_hash[k][0])
+                    self.peers_by_hash.pop(oldest, None)
+
+    def _known_peers(self, info_hash: str) -> list[str]:
+        key = info_hash.casefold()
+        if not key:
+            return []
+        now = time.monotonic()
+        with self._peers_lock:
+            entry = self.peers_by_hash.get(key)
+            if entry is None:
+                return []
+            ts, peers = entry
+            if now - ts > PEER_CACHE_TTL_S:
+                self.peers_by_hash.pop(key, None)
+                return []
+            return list(peers)
+
+    @staticmethod
+    def _merge_peers(fixed: list[str], discovered: list[str]) -> list[str]:
+        """Keep trusted fixed peers first (e.g. loopback in tests), then add discovered public peers."""
+        merged: list[str] = []
+        seen: set[str] = set()
+        for source_list in (fixed, discovered):
+            for peer in source_list:
+                if peer and peer not in seen:
+                    seen.add(peer)
+                    merged.append(peer)
+                    if len(merged) >= MAX_SEEN_PEERS:
+                        return merged
+        return merged
 
     # ------------------------------------------------------------ candidate search
 
@@ -129,6 +185,29 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             logger.info("%s: rejected torrent was not removed: %s", tag, type(exc).__name__)
 
+    @staticmethod
+    def _same_torrent(left: tuple[Any, str] | None, right: tuple[Any, str] | None) -> bool:
+        if left is None or right is None:
+            return False
+        return left[0] == right[0] or (bool(left[1]) and left[1] == right[1])
+
+    def _can_drop_in_race(
+        self, race: dict[str, Any], mine: dict[str, Any], torrent_id: Any, info_hash: str
+    ) -> bool:
+        """Never delete a release shared with the winner or another live candidate in the same race."""
+        target = (torrent_id, info_hash)
+        with race["lock"]:
+            if self._same_torrent(target, race.get("kept")):
+                return False
+            for other in race.get("tries") or ():
+                if other is mine:
+                    continue
+                if other.get("dropped"):
+                    continue
+                if self._same_torrent(target, other.get("torrent")):
+                    return False
+        return True
+
     def _claim(self, race: dict[str, Any], item: dict[str, Any]) -> bool:
         """Claim the right to remove a candidate release; second caller gets False."""
         with race["lock"]:
@@ -137,43 +216,100 @@ class Engine:
             item["dropped"] = True
             return True
 
-    def _metadata_ready(self, torrent_id: Any, deadline: float) -> bool:
-        """Wait until rqbit parses torrent metadata."""
-        until = time.monotonic() + self._step(self.metadata_timeout_s, deadline)
+    def _metadata_ready(
+        self,
+        torrent_id: Any,
+        deadline: float,
+        stop_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait until rqbit parses torrent metadata and exits `initializing` into a ready state."""
+        rem = self._left(deadline)
+        if rem <= 0:
+            return False
+        until = min(deadline, time.monotonic() + min(self.metadata_timeout_s, rem))
         while time.monotonic() < until:
+            if stop_check is not None and stop_check():
+                return False
             try:
-                stats = self.gateway.stats(torrent_id)
+                stats = self.gateway.stats(torrent_id, deadline=until)
             except Exception:  # noqa: BLE001
                 return False
-            if int(stats.get("total_bytes") or 0) > 0:
+            state = stats.get("state")
+            if state == "error":
+                return False
+            if int(stats.get("total_bytes") or 0) > 0 and state in READY_STATES:
                 return True
-            time.sleep(0.1)
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.15, left))
         return False
 
     def _probe(
-        self, track: dict[str, Any], torrent_id: Any, file_index: int, deadline: float, name: str = ""
+        self,
+        track: dict[str, Any],
+        torrent_id: Any,
+        file_index: int,
+        deadline: float,
+        name: str = "",
+        stop_check: Callable[[], bool] | None = None,
     ) -> str:
-        """Ask the bytes themselves whether it is the right song: ok, another, or error name."""
-        try:
-            blob = self.gateway.read_range(
-                torrent_id,
-                file_index,
-                start=0,
-                end=PROBE_BYTES - 1,
-                timeout=self._step(self.playback_budget_s, deadline),
-            )
-        except HTTPStatusError as exc:
+        """Ask the bytes themselves whether it is the right song: ok, another, cancelled, or error name."""
+        for attempt in range(INIT_PROBE_MAX_RETRIES + 1):
+            if stop_check is not None and stop_check():
+                return "cancelled"
+            rem = self._left(deadline)
+            if rem <= 0:
+                return "ReadTimeout"
             try:
-                state = self.gateway.stats(torrent_id).get("state")
-            except Exception:  # noqa: BLE001
-                state = None
-            if state not in ("initializing", "live", "paused", "error"):
-                state = "state unknown"
-            return f"HTTP {exc.response.status_code} (torrent {state})"
-        except Exception as exc:  # noqa: BLE001
-            return type(exc).__name__
-        tags = file_tags(blob)
-        return "another" if tags and tags_contradict(track, tags, name) else "ok"
+                blob = self.gateway.read_range(
+                    torrent_id,
+                    file_index,
+                    start=0,
+                    end=PROBE_BYTES - 1,
+                    timeout=min(self.playback_budget_s, rem),
+                )
+            except HTTPStatusError as exc:
+                status = exc.response.status_code
+                body_has_init = status == 500 and "initializing" in (exc.response.text or "").casefold()
+                state: Any = None
+                stats_left = self._left(deadline)
+                if stats_left > 0:
+                    try:
+                        state = self.gateway.stats(
+                            torrent_id, deadline=min(deadline, time.monotonic() + min(2.0, stats_left))
+                        ).get("state")
+                    except Exception:  # noqa: BLE001
+                        state = None
+                # Handle both direct `initializing` and the reverse race where stream returned
+                # HTTP 500 during init but stats() already observes `live` milliseconds later.
+                transient_init = status == 500 and (
+                    state == "initializing" or (body_has_init and state in READY_STATES)
+                )
+                if (
+                    transient_init
+                    and attempt < INIT_PROBE_MAX_RETRIES
+                    and self._left(deadline) > 0
+                    and not (stop_check is not None and stop_check())
+                ):
+                    if state == "initializing":
+                        wait_until = min(deadline, time.monotonic() + INIT_PROBE_WAIT_CAP_S)
+                        self._metadata_ready(torrent_id, wait_until, stop_check=stop_check)
+                    else:
+                        left = self._left(deadline)
+                        if left > 0:
+                            time.sleep(min(INIT_PROBE_SLEEP_S, left))
+                    continue
+                if state not in ("initializing", "live", "paused", "error"):
+                    state = "initializing" if body_has_init else "state unknown"
+                elif body_has_init and state in READY_STATES:
+                    state = "initializing"
+                return f"HTTP {status} (torrent {state})"
+            except Exception as exc:  # noqa: BLE001
+                return type(exc).__name__
+            tags = file_tags(blob)
+            return "another" if tags and tags_contradict(track, tags, name) else "ok"
+        return "HTTP 500 (torrent initializing)"
 
     def _attempt(
         self,
@@ -186,16 +322,21 @@ class Engine:
     ) -> tuple[dict[str, Any], str] | None:
         """One candidate up to first bytes; `None` — failed, reason in log and in `mine["reason"]`."""
         locator = candidate.get("source_locator")
+        stop_check = lambda: bool(race["stop"])  # noqa: E731
+        if stop_check():
+            return None
         try:
             extra, state = self._acquire(candidate, track, deadline, tag)
         except AcquireFailed as exc:
             mine["reason"] = exc.reason
-            self.mark_failed(locator)
+            if not stop_check():
+                self.mark_failed(locator)
             return None
         except Exception as exc:  # noqa: BLE001
-            logger.info("%s: candidate rejected by engine: %s", tag, type(exc).__name__)
-            mine["reason"] = "unavailable"
-            self.mark_failed(locator)
+            if not stop_check():
+                logger.info("%s: candidate rejected by engine: %s", tag, type(exc).__name__)
+                mine["reason"] = "unavailable"
+                self.mark_failed(locator)
             return None
         torrent_id = extra.get("rqbit_id")
         info_hash = str(extra.get("info_hash") or "")
@@ -203,15 +344,19 @@ class Engine:
             mine["torrent"] = (torrent_id, info_hash)
             stopped = race["stop"]
         if stopped:
-            if self._claim(race, mine):
+            if self._can_drop_in_race(race, mine, torrent_id, info_hash) and self._claim(race, mine):
                 self._drop(torrent_id, info_hash, tag)
             return None
-        if not self._metadata_ready(torrent_id, deadline):
+        if not self._metadata_ready(torrent_id, deadline, stop_check=stop_check):
+            if stop_check():
+                if self._can_drop_in_race(race, mine, torrent_id, info_hash) and self._claim(race, mine):
+                    self._drop(torrent_id, info_hash, tag)
+                return None
             mine["reason"] = "unavailable"
-            if not race["stop"] and self._claim(race, mine):
+            if self._can_drop_in_race(race, mine, torrent_id, info_hash) and self._claim(race, mine):
                 logger.info("%s: candidate gave no metadata in time (%d ms)", tag, _ms(mine["began"]))
                 self._drop(torrent_id, info_hash, tag)
-                self.mark_failed(locator, info_hash)
+            self.mark_failed(locator, info_hash)
             return None
         # Remembered file already played and its tags were verified.
         if candidate.get("remembered_file") is not None and candidate.get("verified"):
@@ -219,9 +364,16 @@ class Engine:
         else:
             mine["probing"] = time.monotonic()
             verdict = self._probe(
-                track, torrent_id, int(extra.get("file_index") or 0), deadline, str(extra.get("file_name") or "")
+                track,
+                torrent_id,
+                int(extra.get("file_index") or 0),
+                deadline,
+                str(extra.get("file_name") or ""),
+                stop_check=stop_check,
             )
-        if race["stop"]:
+        if stop_check() or verdict == "cancelled":
+            if self._can_drop_in_race(race, mine, torrent_id, info_hash) and self._claim(race, mine):
+                self._drop(torrent_id, info_hash, tag)
             return None
         extra["verified"] = verdict == "ok"
         if verdict != "ok":
@@ -231,7 +383,7 @@ class Engine:
             else:
                 mine["reason"] = "unavailable"
                 logger.info("%s: gave no audio: %s after %d ms", tag, verdict, _ms(mine["probing"]))
-            if self._claim(race, mine):
+            if self._can_drop_in_race(race, mine, torrent_id, info_hash) and self._claim(race, mine):
                 self._drop(torrent_id, info_hash, tag)
             self.mark_failed(locator, info_hash)
             return None
@@ -244,8 +396,8 @@ class Engine:
         fresh = [item for item in ranked if not self.recently_failed(item.get("source_locator"))]
         stale = [item for item in ranked if self.recently_failed(item.get("source_locator"))]
         waiting = list(enumerate((fresh + stale)[:MAX_CANDIDATES], start=1))
-        race: dict[str, Any] = {"lock": threading.Lock(), "stop": False}
         tries: list[dict[str, Any]] = []
+        race: dict[str, Any] = {"lock": threading.Lock(), "stop": False, "kept": None, "tries": tries}
         pool = ThreadPoolExecutor(max_workers=MAX_CANDIDATES)
 
         def failure() -> AcquireFailed:
@@ -257,12 +409,13 @@ class Engine:
         def stop_all(winner: dict[str, Any] | None) -> None:
             with race["lock"]:
                 race["stop"] = True
+                kept = winner.get("torrent") if winner else None
+                race["kept"] = kept
                 live = [
                     (item, item.get("torrent"))
                     for item in tries
                     if item is not winner and not item["future"].done()
                 ]
-            kept = winner.get("torrent") if winner else None
             for item, torrent in live:
                 if winner is not None:
                     logger.info("%s: removed, #%d answered first", item["tag"], winner["number"])
@@ -273,7 +426,7 @@ class Engine:
                 if item.get("late"):
                     self.mark_failed(item["candidate"].get("source_locator"), torrent[1])
                 # Two candidates can be the same release — leave it alone.
-                if kept is None or (torrent[0] != kept[0] and not (torrent[1] and torrent[1] == kept[1])):
+                if not self._same_torrent(torrent, kept):
                     if self._claim(race, item):
                         self._drop(torrent[0], torrent[1], item["tag"])
 
@@ -310,8 +463,9 @@ class Engine:
                             "candidate": candidate,
                             "began": time.monotonic(),
                         }
+                        with race["lock"]:
+                            tries.append(mine)
                         mine["future"] = pool.submit(self._attempt, candidate, track, deadline, tag, race, mine)
-                        tries.append(mine)
                     continue
                 live = [item["future"] for item in tries if not item["future"].done()]
                 if not live and not waiting:
@@ -346,14 +500,16 @@ class Engine:
 
         if not (locator or isinstance(payload, (bytes, bytearray))):
             raise AcquireFailed("not_found")
+        if self._left(deadline) <= 0:
+            raise AcquireFailed("unavailable")
         dest = self._rqbit_dest()
-        peers = self._rqbit_peers()
+        fixed_peers = self._rqbit_peers()
         began = time.monotonic()
         source: str | bytes
         if locator:
             # Indexer URL can be a redirect to magnet — rqbit will not follow it.
             # The URL itself does not leave this function: it contains Prowlarr apikey.
-            resolved = resolve_locator(str(locator), timeout=self._step(RESOLVE_TIMEOUT_S, deadline))
+            resolved = resolve_locator(str(locator), timeout=min(RESOLVE_TIMEOUT_S, max(0.1, self._left(deadline))))
             if resolved is None:
                 logger.info("%s: candidate locator did not resolve (%d ms)", tag, _ms(began))
                 raise AcquireFailed("unavailable")
@@ -367,11 +523,12 @@ class Engine:
             or ""
         ).casefold()
         files = self.files_by_hash.get(known) if known else None
+        discovered_peers: list[str] = []
         held: dict[str, Any] | None = None
         if known and isinstance(source, str):
             # The release is already in rqbit - take the file list and readiness from it, not from the swarm.
             try:
-                held = gateway.held(known)
+                held = gateway.held(known, deadline=deadline)
             except Exception as exc:  # noqa: BLE001
                 logger.info("%s: engine did not answer about the release: %s", tag, type(exc).__name__)
                 held = None
@@ -383,8 +540,15 @@ class Engine:
         else:
             # First file list, only then addition: `list_only` downloads nothing,
             # and this is the only moment when a file can still be picked instead of downloading the whole release.
+            list_peers = self._merge_peers(fixed_peers, self._known_peers(known))
+            list_deadline = min(deadline, time.monotonic() + self.list_timeout_s)
             try:
-                files = gateway.list_files(source, peers=peers, timeout=self._step(self.list_timeout_s, deadline))
+                files, discovered_peers = gateway.list_files_with_peers(
+                    source,
+                    peers=list_peers,
+                    timeout=self.list_timeout_s,
+                    deadline=list_deadline,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.info(
                     "%s: candidate metadata did not arrive: %s after %d ms (%s)",
@@ -396,6 +560,7 @@ class Engine:
                 raise AcquireFailed("unavailable") from None
             if known:
                 self.files_by_hash[known] = files
+                self._remember_peers(known, discovered_peers)
         remembered = chosen.get("remembered_file")
         file_index: int | None
         if remembered is not None and any(int(item["index"]) == remembered for item in files):
@@ -423,15 +588,32 @@ class Engine:
         if held is not None:
             try:
                 before = snapshot(
-                    gateway.stats(held["id"]), file_index=file_index, file_size=int(picked.get("length") or 0)
+                    gateway.stats(held["id"], deadline=deadline),
+                    file_index=file_index,
+                    file_size=int(picked.get("length") or 0),
                 )
                 complete = bool(before and before["have_pct"] == 100)
             except Exception:  # noqa: BLE001
                 complete = False
+        # Use peers discovered in this call immediately (even when `known` is empty before add),
+        # falling back to TTL-cached peers if `files` came from memory.
+        add_peers = self._merge_peers(fixed_peers, discovered_peers or self._known_peers(known))
         if isinstance(source, str):
-            added = gateway.add_source(source, output_folder=str(dest), peers=peers, only_file=file_index)
+            added = gateway.add_source(
+                source,
+                output_folder=str(dest),
+                peers=add_peers,
+                only_file=file_index,
+                deadline=deadline,
+            )
         else:
-            added = gateway.add_torrent(source, output_folder=str(dest), peers=peers, only_file=file_index)
+            added = gateway.add_torrent(
+                source,
+                output_folder=str(dest),
+                peers=add_peers,
+                only_file=file_index,
+                deadline=deadline,
+            )
         info_hash = str(
             added.get("info_hash")
             or (magnet_info_hash(source) if isinstance(source, str) else "")
@@ -446,6 +628,8 @@ class Engine:
         }
         if info_hash:
             self.files_by_hash.setdefault(info_hash, files)
+            if discovered_peers:
+                self._remember_peers(info_hash, discovered_peers)
             extra["info_hash"] = info_hash
         if locator and info_hash:
             # Only magnet without private tracker keys is stored, not indexer URL.
@@ -460,21 +644,26 @@ class Engine:
         `ensure_source` looks up torrent by info_hash and re-adds it if rqbit lost it.
         """
         only_file = int(record.get("file_index") or 0)
+        info_hash = str(record.get("info_hash") or "").casefold()
+        peers = self._merge_peers(self._rqbit_peers(), self._known_peers(info_hash))
+        deadline = time.monotonic() + min(self.list_timeout_s, READ_TIMEOUT_S)
         try:
             if record.get("locator"):
                 torrent = self.gateway.ensure_source(
                     str(record["locator"]),
-                    record.get("info_hash") or None,
+                    info_hash or None,
                     output_folder=str(self._rqbit_dest()),
-                    peers=self._rqbit_peers(),
+                    peers=peers,
                     only_file=only_file,
+                    deadline=deadline,
                 )
             elif record.get("torrent"):
                 torrent = self.gateway.add_torrent(
                     bytes(record["torrent"]),
                     output_folder=str(self._rqbit_dest()),
-                    peers=self._rqbit_peers(),
+                    peers=peers,
                     only_file=only_file,
+                    deadline=deadline,
                 )
             else:
                 return None
@@ -482,4 +671,3 @@ class Engine:
             logger.warning("source reissue failed: %s", type(exc).__name__)
             return None
         return torrent.get("id")
-

@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import logging
 import os
+import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path, PurePosixPath
@@ -20,6 +23,9 @@ _PASS_HEADERS = ("content-type", "content-length", "content-range", "accept-rang
 # re-requests on its own with a new range request — so keeping the connection
 # with rqbit longer is unnecessary: no one is reading it anymore anyway.
 READ_TIMEOUT_S = 20.0
+MAX_SEEN_PEERS = 32
+_ENSURE_INIT_RETRIES = 5
+_ENSURE_INIT_SLEEP_S = 0.2
 
 
 class StreamAborted(Exception):
@@ -62,6 +68,53 @@ def magnet_info_hash(locator: str) -> str | None:
     return None
 
 
+def parse_public_peers(raw: Any, *, limit: int = MAX_SEEN_PEERS) -> list[str]:
+    """Validate and normalize untrusted `seen_peers` from rqbit into public `ip:port` strings.
+
+    Accepts only numeric IPv4 `a.b.c.d:port` and IPv6 `[addr]:port` with a valid port and a
+    globally routable address (`is_global` and not multicast). Private, loopback, link-local,
+    multicast, unspecified, and malformed entries are dropped.
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        if text.startswith("["):
+            host, sep, port_str = text[1:].partition("]:")
+            if not sep:
+                continue
+        else:
+            if text.count(":") != 1:
+                continue
+            host, port_str = text.split(":", 1)
+        try:
+            port = int(port_str)
+            if not (1 <= port <= 65535):
+                continue
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if not addr.is_global or addr.is_multicast:
+            continue
+        normalized = f"[{addr}]:{port}" if addr.version == 6 else f"{addr}:{port}"
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        out.append(normalized)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _is_initializing_http_error(exc: httpx.HTTPStatusError) -> bool:
+    return exc.response.status_code == 500 and "initializing" in (exc.response.text or "").casefold()
+
 
 class RqbitGateway:
     def __init__(
@@ -80,9 +133,37 @@ class RqbitGateway:
         # transport is supplied by tests: mock rqbit without network.
         self._transport = transport
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, transport=transport)
+        self._selection_locks_guard = threading.Lock()
+        self._selection_locks: dict[str, threading.Lock] = {}
 
     def close(self) -> None:
         self._client.close()
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._selection_locks_guard:
+            lock = self._selection_locks.get(key)
+            if lock is None:
+                if len(self._selection_locks) >= 2048:
+                    # Drop unlocked entries if the map ever grows large.
+                    self._selection_locks = {
+                        k: v for k, v in self._selection_locks.items() if v.locked()
+                    }
+                lock = threading.Lock()
+                self._selection_locks[key] = lock
+            return lock
+
+    def _timeout_for(self, deadline: float | None, *, cap: float | None = None) -> float:
+        """Compute bounded httpx timeout from an optional monotonic deadline.
+
+        Never returns `None` (in httpx `timeout=None` disables timeouts completely).
+        Raises `httpx.ReadTimeout` immediately when the deadline has already expired.
+        """
+        if deadline is None:
+            return min(self._timeout, cap) if cap is not None else self._timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise httpx.ReadTimeout("deadline exceeded")
+        return min(remaining, cap) if cap is not None else remaining
 
     def create_from_folder(self, folder: str) -> dict:
         response = self._client.post(
@@ -101,12 +182,47 @@ class RqbitGateway:
         response.raise_for_status()
         return response.content
 
+    @staticmethod
+    def _parse_list_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+        details = payload.get("details") or {}
+        files = []
+        for index, item in enumerate(details.get("files") or []):
+            name = str(item.get("name") or "/".join(item.get("components") or []))
+            files.append(
+                {"index": index, "name": name, "length": int(item.get("length") or 0)}
+            )
+        seen_peers = parse_public_peers(payload.get("seen_peers"))
+        return files, seen_peers
+
+    def list_files_with_peers(
+        self,
+        source: str | bytes,
+        *,
+        peers: list[str] | None = None,
+        timeout: float = 12.0,
+        deadline: float | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """File list of a release plus public `seen_peers` without downloading a single byte."""
+        body = source.strip().encode() if isinstance(source, str) else bytes(source)
+        params = {"list_only": "true"}
+        if peers:
+            params["initial_peers"] = ",".join(peers)
+        effective_timeout = (
+            self._timeout_for(deadline, cap=timeout) if deadline is not None else timeout
+        )
+        response = self._client.post(
+            "/torrents", content=body, params=params, timeout=effective_timeout
+        )
+        response.raise_for_status()
+        return self._parse_list_payload(response.json())
+
     def list_files(
         self,
         source: str | bytes,
         *,
         peers: list[str] | None = None,
         timeout: float = 12.0,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         """File list of a release without downloading a single byte.
 
@@ -120,46 +236,72 @@ class RqbitGateway:
         reason, `peers` are needed here: without DHT and a tracker, a magnet cannot
         be resolved at all, which is exactly how our test setup works.
         """
-        body = source.strip().encode() if isinstance(source, str) else bytes(source)
-        params = {"list_only": "true"}
-        if peers:
-            params["initial_peers"] = ",".join(peers)
-        response = self._client.post(
-            "/torrents", content=body, params=params, timeout=timeout
+        files, _ = self.list_files_with_peers(
+            source, peers=peers, timeout=timeout, deadline=deadline
         )
-        response.raise_for_status()
-        details = response.json().get("details") or {}
-        files = []
-        for index, item in enumerate(details.get("files") or []):
-            name = str(item.get("name") or "/".join(item.get("components") or []))
-            files.append(
-                {"index": index, "name": name, "length": int(item.get("length") or 0)}
-            )
         return files
 
-    def _ensure_included(self, torrent_id: int | str, only_file: int) -> None:
+    def _ensure_included(
+        self,
+        torrent_id: int | str,
+        only_file: int,
+        *,
+        lock_key: str | None = None,
+        deadline: float | None = None,
+    ) -> None:
         """Add a file to the download list of an already added torrent.
 
         A second track from the same album maps to the exact same torrent, which only has
         the first file marked. rqbit does not pull unmarked files, and the stream
         would stall forever instead of playing the second song.
+
+        Serialized per torrent so two concurrent Plays do not read the same stale selection
+        and overwrite each other's file. Skips POST when the target file is already included.
         """
-        wanted = {int(only_file)}
-        # Cannot append without the list of already marked files: update_only_files
-        # replaces the entire selection, and a single-file request would deselect
-        # the song currently playing in another session of the same album.
-        response = self._client.get(f"/torrents/{torrent_id}")
-        response.raise_for_status()
-        details = response.json()
-        for index, item in enumerate(details.get("files") or []):
-            padding = bool((item.get("attributes") or {}).get("padding"))
-            if item.get("included") and not padding:
-                wanted.add(index)
-        updated = self._client.post(
-            f"/torrents/{torrent_id}/update_only_files",
-            json={"only_files": sorted(wanted)},
-        )
-        updated.raise_for_status()
+        key = (lock_key or f"id:{torrent_id}").casefold()
+        lock = self._lock_for(key)
+        if deadline is not None:
+            wait_s = deadline - time.monotonic()
+            if wait_s <= 0 or not lock.acquire(timeout=wait_s):
+                raise httpx.ReadTimeout("deadline exceeded waiting for selection lock")
+        else:
+            lock.acquire()
+        try:
+            target = int(only_file)
+            limit_at = deadline if deadline is not None else time.monotonic() + self._timeout
+            while True:
+                try:
+                    response = self._client.get(
+                        f"/torrents/{torrent_id}",
+                        timeout=self._timeout_for(deadline),
+                    )
+                    response.raise_for_status()
+                    details = response.json()
+                    files = details.get("files") or []
+                    already_included = (
+                        0 <= target < len(files) and bool(files[target].get("included"))
+                    )
+                    if already_included:
+                        return
+                    wanted = {target}
+                    for index, item in enumerate(files):
+                        padding = bool((item.get("attributes") or {}).get("padding"))
+                        if item.get("included") and not padding:
+                            wanted.add(index)
+                    updated = self._client.post(
+                        f"/torrents/{torrent_id}/update_only_files",
+                        json={"only_files": sorted(wanted)},
+                        timeout=self._timeout_for(deadline),
+                    )
+                    updated.raise_for_status()
+                    return
+                except httpx.HTTPStatusError as exc:
+                    rem = limit_at - time.monotonic()
+                    if not _is_initializing_http_error(exc) or rem <= 0.05:
+                        raise
+                    time.sleep(min(_ENSURE_INIT_SLEEP_S, rem))
+        finally:
+            lock.release()
 
     def list_torrents(self) -> list[dict]:
         """All releases at once with `stats`: how many bytes each currently holds on disk."""
@@ -172,8 +314,11 @@ class RqbitGateway:
         response = self._client.post(f"/torrents/{torrent_id}/delete")
         response.raise_for_status()
 
-    def stats(self, torrent_id: int | str) -> dict:
-        response = self._client.get(f"/torrents/{torrent_id}/stats/v1")
+    def stats(self, torrent_id: int | str, *, deadline: float | None = None) -> dict:
+        response = self._client.get(
+            f"/torrents/{torrent_id}/stats/v1",
+            timeout=self._timeout_for(deadline),
+        )
         response.raise_for_status()
         return response.json()
 
@@ -198,25 +343,35 @@ class RqbitGateway:
         except (httpx.HTTPError, OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError):
             return None
 
-    def add_peers(self, torrent_id: int | str, peers: list[str]) -> None:
+    def add_peers(
+        self, torrent_id: int | str, peers: list[str], *, deadline: float | None = None
+    ) -> None:
         if not peers:
             return
         response = self._client.post(
             f"/torrents/{torrent_id}/add_peers",
             content="\n".join(peers).encode(),
+            timeout=self._timeout_for(deadline),
         )
+        # rqbit 9.0.1 returns HTTP 500 ("torrent is not live") for add_peers while initializing;
+        # initial_peers were already passed in POST /torrents, so treat this as a benign no-op.
+        if response.status_code == 500 and "not live" in (response.text or "").casefold():
+            return
         response.raise_for_status()
 
-    def held(self, info_hash: str) -> dict[str, Any] | None:
+    def held(self, info_hash: str, *, deadline: float | None = None) -> dict[str, Any] | None:
         """A release that is already held in rqbit: its number and file list - without going to the network.
 
         `list_only` by magnet takes metadata from the seeders every time, even when the release
         is fully downloaded (13.10: 72 of 82 runs went "by link" with 418 releases on disk).
         """
-        found = self._existing(info_hash)
+        found = self._existing(info_hash, deadline=deadline)
         if found is None:
             return None
-        response = self._client.get(f"/torrents/{found['id']}")
+        response = self._client.get(
+            f"/torrents/{found['id']}",
+            timeout=self._timeout_for(deadline),
+        )
         response.raise_for_status()
         files = []
         for index, item in enumerate(response.json().get("files") or []):
@@ -224,9 +379,11 @@ class RqbitGateway:
             files.append({"index": index, "name": name, "length": int(item.get("length") or 0)})
         return {"id": found["id"], "files": files} if files else None
 
-    def _existing(self, info_hash: str) -> dict | None:
+    def _existing(self, info_hash: str, *, deadline: float | None = None) -> dict | None:
         wanted = info_hash.casefold()
-        for item in self._client.get("/torrents").json().get("torrents") or []:
+        response = self._client.get("/torrents", timeout=self._timeout_for(deadline))
+        response.raise_for_status()
+        for item in response.json().get("torrents") or []:
             if str(item.get("info_hash", "")).casefold() == wanted:
                 return item
         return None
@@ -239,6 +396,7 @@ class RqbitGateway:
         output_folder: str | None,
         peers: list[str] | None,
         only_file: int | None = None,
+        deadline: float | None = None,
     ) -> dict:
         """The single addition path: rqbit accepts .torrent bytes,
         magnet, and http(s) link via the same POST /torrents.
@@ -253,14 +411,21 @@ class RqbitGateway:
         track does not create a second download or a second directory on disk.
         """
         if info_hash is None:
-            listed = self._client.post("/torrents", content=body, params={"list_only": "true"})
+            listed = self._client.post(
+                "/torrents",
+                content=body,
+                params={"list_only": "true"},
+                timeout=self._timeout_for(deadline),
+            )
             listed.raise_for_status()
             info_hash = listed.json()["details"]["info_hash"]
-        found = self._existing(info_hash)
+        found = self._existing(info_hash, deadline=deadline)
         if found is not None:
             if only_file is not None:
-                self._ensure_included(found["id"], only_file)
-            self.add_peers(found["id"], peers or [])
+                self._ensure_included(
+                    found["id"], only_file, lock_key=info_hash, deadline=deadline
+                )
+            self.add_peers(found["id"], peers or [], deadline=deadline)
             return found
         params: dict[str, str] = {"overwrite": "true"}
         if only_file is not None:
@@ -274,17 +439,52 @@ class RqbitGateway:
             # For magnet, this is the only way to obtain metadata at all:
             # without DHT and trackers, peers must already be known at addition time.
             params["initial_peers"] = ",".join(peers)
-        added = self._client.post("/torrents", content=body, params=params)
-        added.raise_for_status()
-        payload = added.json()
+        try:
+            added = self._client.post(
+                "/torrents",
+                content=body,
+                params=params,
+                timeout=self._timeout_for(deadline),
+            )
+            added.raise_for_status()
+            payload = added.json()
+        except httpx.TimeoutException:
+            # Ambiguous POST timeout: rqbit may have finished adding the torrent right at the cutoff.
+            if info_hash and (deadline is None or deadline - time.monotonic() >= 0.5):
+                recovered = self._existing(info_hash, deadline=deadline)
+                if recovered is not None:
+                    if only_file is not None:
+                        self._ensure_included(
+                            recovered["id"], only_file, lock_key=info_hash, deadline=deadline
+                        )
+                    self.add_peers(recovered["id"], peers or [], deadline=deadline)
+                    return recovered
+            raise
         details = payload.get("details") or {}
         torrent_id = payload.get("id")
         if torrent_id is None:
             torrent_id = details.get("id")
         if torrent_id is None:
             raise RuntimeError("rqbit add returned no id")
+        effective_hash = str(details.get("info_hash") or info_hash or "").casefold() or None
         result = {"id": torrent_id, **details}
-        self.add_peers(torrent_id, peers or [])
+        # In rqbit 9.0.1, a concurrent POST for an already managed release returns HTTP 200
+        # with the existing id without merging `only_files`. Check the returned file list first:
+        # if `only_file` is already marked included, no extra GET/POST is needed; otherwise converge under lock.
+        returned_files = details.get("files") or []
+        already_selected = (
+            only_file is not None
+            and 0 <= int(only_file) < len(returned_files)
+            and bool(returned_files[int(only_file)].get("included"))
+        )
+        if only_file is not None and not already_selected:
+            self._ensure_included(
+                torrent_id, only_file, lock_key=effective_hash, deadline=deadline
+            )
+        # Peers were already passed via `initial_peers` on POST /torrents; only call add_peers
+        # when converging an already-managed torrent (best-effort, ignores 500 "not live").
+        if not already_selected and peers:
+            self.add_peers(torrent_id, peers, deadline=deadline)
         return result
 
     def add_torrent(
@@ -294,6 +494,7 @@ class RqbitGateway:
         output_folder: str | None = None,
         peers: list[str] | None = None,
         only_file: int | None = None,
+        deadline: float | None = None,
     ) -> dict:
         return self._add(
             torrent,
@@ -301,6 +502,7 @@ class RqbitGateway:
             output_folder=output_folder,
             peers=peers,
             only_file=only_file,
+            deadline=deadline,
         )
 
     def add_source(
@@ -310,6 +512,7 @@ class RqbitGateway:
         output_folder: str | None = None,
         peers: list[str] | None = None,
         only_file: int | None = None,
+        deadline: float | None = None,
     ) -> dict:
         """magnet: or http(s) URL to .torrent."""
         text = locator.strip()
@@ -319,6 +522,7 @@ class RqbitGateway:
             output_folder=output_folder,
             peers=peers,
             only_file=only_file,
+            deadline=deadline,
         )
 
     def ensure_source(
@@ -329,6 +533,7 @@ class RqbitGateway:
         output_folder: str | None = None,
         peers: list[str] | None = None,
         only_file: int | None = None,
+        deadline: float | None = None,
     ) -> dict:
         """Return torrent, re-adding it if rqbit no longer knows it.
 
@@ -339,13 +544,19 @@ class RqbitGateway:
         rqbit will return the already added torrent on its own.
         """
         if info_hash:
-            found = self._existing(info_hash)
+            found = self._existing(info_hash, deadline=deadline)
             if found is not None:
                 if only_file is not None:
-                    self._ensure_included(found["id"], only_file)
+                    self._ensure_included(
+                        found["id"], only_file, lock_key=info_hash, deadline=deadline
+                    )
                 return found
         return self.add_source(
-            locator, output_folder=output_folder, peers=peers, only_file=only_file
+            locator,
+            output_folder=output_folder,
+            peers=peers,
+            only_file=only_file,
+            deadline=deadline,
         )
 
     def read_range(

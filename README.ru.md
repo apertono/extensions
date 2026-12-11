@@ -2,7 +2,7 @@
 
 [English version](README.md)
 
-Статус: бета, версия `v0.9.0-beta`, как у ядра Apertonodo.
+Статус: бета, версия `v0.9.1-beta`, как у ядра Apertonodo.
 
 Расширения для [Apertonodo](https://github.com/apertono) — личного музыкального сервера, который вы
 ставите у себя (ядро: [github.com/reynikman/apertonodo](https://github.com/reynikman/apertonodo)). Ядро не знает, откуда берётся файл: оно говорит с расширением по HTTP-договору
@@ -58,6 +58,8 @@ BitTorrent (`bittorrent_ext`):
 | `RQBIT_OUTPUT` | Папка, куда пишет `rqbit` (её же должно видеть расширение) | `$EXT_DATA_DIR/rqbit` |
 | `RQBIT_DATA_ROOT`, `RQBIT_DATA_MOUNT` | Путь к данным глазами `rqbit` и глазами расширения | `/data`, `/data/rqbit` |
 | `RQBIT_PEER` | Необязательный фиксированный пир, для тестов | нет |
+| `RQBIT_HTTP_PROXY` | Необязательный HTTP/HTTPS-прокси, передаётся в `rqbit` как `HTTP_PROXY`/`HTTPS_PROXY` (используется HTTP-клиентами `rqbit`, включая HTTP-трекеры; P2P-трафик к пирам TCP/UDP и DHT остаются прямыми; при недоступности прокси HTTP API `rqbit` продолжает работать, а поиск пиров опирается на DHT и известных пиров) | нет |
+| `RQBIT_NO_PROXY` | Список хостов через запятую в обход HTTP-прокси `rqbit` | `localhost,127.0.0.1,rqbit,bittorrent,books,rutracker,api,postgres` |
 | `INDEX_URLS` | Списки раздач через запятую (например, расширение RuTracker) | нет |
 | `TORZNAB_URL`, `TORZNAB_APIKEY`, `TORZNAB_TIMEOUT_S` | Необязательный запасной индексатор Torznab | нет, нет, `6` |
 | `EXT_DATA_DIR` | Папка состояния | `/data` |

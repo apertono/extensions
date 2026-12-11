@@ -7,6 +7,9 @@ services:
       RQBIT_LSD_DISABLE: "true"
       RQBIT_UPNP_PORT_FORWARD_DISABLE: "true"
       RQBIT_IPV4_ONLY: "true"
+      HTTP_PROXY: ${RQBIT_HTTP_PROXY:-}
+      HTTPS_PROXY: ${RQBIT_HTTP_PROXY:-}
+      NO_PROXY: ${RQBIT_NO_PROXY:-localhost,127.0.0.1,rqbit,bittorrent,books,rutracker,api,postgres}
     volumes:
       - ${RQBIT_DATA:-rqbit-data}:/data
     command: ["server", "start", "--persistence-location", "/data/session", "/data"]
