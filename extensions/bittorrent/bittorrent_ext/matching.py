@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 from bittorrent_ext import classical
@@ -62,6 +63,43 @@ DERIVATIVE_FILE_WORDS = (
     "edit",
     "mix",
 )
+_CONTAINER_DERIVATIVE_RAW = (
+    "live",
+    "concert",
+    "concerts",
+    "bootleg",
+    "bootlegs",
+    "unplugged",
+    "soundboard",
+    "demo",
+    "remix",
+    "acoustic",
+    "лайв",
+    "концерт",
+    "концерты",
+    "бутлег",
+    "бутлеги",
+)
+_PATH_DERIVATIVE_EXTRA_RAW = (
+    "concert",
+    "concerts",
+    "bootleg",
+    "bootlegs",
+    "unplugged",
+    "soundboard",
+    "концерт",
+    "концерты",
+    "лайв",
+    "бутлег",
+    "бутлеги",
+)
+_DISCOGRAPHY_RAW = ("discography", "дискография", "anthology")
+_DERIVATIVE_PHRASES_RE = re.compile(
+    r"\b(?:101\s+proof|monsters\s+of\s+rock|live\s+at|live\s+in|live\s+from|in\s+concert|on\s+stage)\b"
+)
+_BOX_SET_RE = re.compile(r"\bbox\s+set\b")
+_BRACKETED_RE = re.compile(r"[\(\[]([^\)\]]*)[\)\]]")
+_TRAILING_DASH_RE = re.compile(r"[-–—]\s*([^-–—\(\[\)\]]+)$")
 SEARCH_STOPWORDS_RAW = (
     "the",
     "a",
@@ -118,6 +156,27 @@ def fold_query(value: str) -> str:
     return text.translate(_CYR_TO_LAT)
 
 
+_RAW_NON_ALNUM = re.compile(r"[^\w\s]+", re.UNICODE)
+_RAW_SPACES = re.compile(r"\s+")
+
+
+def _fold_raw(value: str) -> str:
+    """Fold text while keeping all parenthetical contents (e.g. '(Live version)')."""
+    text = unicodedata.normalize("NFKC", value).casefold()
+    text = _RAW_NON_ALNUM.sub(" ", text)
+    text = _RAW_SPACES.sub(" ", text).strip()
+    return text.translate(_CYR_TO_LAT)
+
+
+_CONTAINER_DERIVATIVE_WORDS = frozenset(fold_query(w) for w in _CONTAINER_DERIVATIVE_RAW)
+_PATH_DERIVATIVE_WORDS = frozenset(
+    (*DERIVATIVE_FILE_WORDS, *(fold_query(w) for w in _PATH_DERIVATIVE_EXTRA_RAW))
+)
+_DISCOGRAPHY_WORDS = frozenset(fold_query(w) for w in _DISCOGRAPHY_RAW)
+_SUFFIX_DERIVATIVE_WORDS = frozenset(
+    (*DERIVATIVE_FILE_WORDS, *_CONTAINER_DERIVATIVE_WORDS)
+)
+_LIVE_WORDS = frozenset(("live", fold_query("лайв")))
 SEARCH_STOPWORDS = frozenset(fold_query(word) for word in SEARCH_STOPWORDS_RAW)
 
 
@@ -420,6 +479,136 @@ def _title_words(track: dict[str, Any]) -> set[str]:
     }
 
 
+def _has_derivative_marker(text: str) -> bool:
+    """True if text contains any single-word or compound derivative/live marker."""
+    folded = _fold_raw(text.replace("_", " "))
+    words = set(folded.split())
+    if words & _CONTAINER_DERIVATIVE_WORDS:
+        return True
+    return bool(_DERIVATIVE_PHRASES_RE.search(folded))
+
+
+def _effective_subpath(files: list[dict[str, Any]], path: str) -> str:
+    """Strip a shared top-level discography container folder only when strictly verified.
+
+    Relative rqbit paths (without a verified common container) are returned unchanged.
+    """
+    if len(files) < 2:
+        return path
+    parts = path.split("/")
+    if len(parts) < 3 or not parts[0]:
+        return path
+    top = parts[0]
+    for item in files:
+        item_parts = str(item.get("name") or "").split("/")
+        if len(item_parts) < 3 or not item_parts[0] or item_parts[0] != top:
+            return path
+    folded_top = _fold_raw(top.replace("_", " "))
+    top_words = set(folded_top.split())
+    has_marker = _has_derivative_marker(top)
+    is_mixed_studio_live = (
+        "studio" in top_words
+        and "live" in top_words
+        and not _DERIVATIVE_PHRASES_RE.search(folded_top)
+        and not (top_words & (_CONTAINER_DERIVATIVE_WORDS - {"live"}))
+    )
+    is_discography = (
+        bool(top_words & _DISCOGRAPHY_WORDS) or bool(_BOX_SET_RE.search(folded_top))
+    ) and not has_marker
+    if is_mixed_studio_live or is_discography:
+        return "/".join(parts[1:])
+    return path
+
+
+def _requested_phrases(text: str) -> set[str]:
+    return {
+        _RAW_SPACES.sub(" ", match.group(0)).strip()
+        for match in _DERIVATIVE_PHRASES_RE.finditer(text)
+    }
+
+
+def _has_unwanted_phrase(folded: str, requested_phrases: set[str], *, allow_live: bool) -> bool:
+    if allow_live:
+        return False
+    for match in _DERIVATIVE_PHRASES_RE.finditer(folded):
+        phrase = _RAW_SPACES.sub(" ", match.group(0)).strip()
+        if phrase not in requested_phrases:
+            return True
+    return False
+
+
+def _strip_artist_prefix(segment: str, artist_folded: str) -> str:
+    """Strip a leading '<artist> - ' prefix when followed by non-year/disc album text."""
+    if not artist_folded:
+        return segment
+    parts = re.split(r"\s+[-–—]\s+", segment.strip(), maxsplit=1)
+    if len(parts) == 2 and _fold_raw(parts[0].replace("_", " ")) == artist_folded:
+        rest_folded = _fold_raw(parts[1].replace("_", " "))
+        if any(tok.isalpha() and tok not in {"cd", "disc"} for tok in rest_folded.split()):
+            return parts[1]
+    return segment
+
+
+def _has_suffix_derivative(
+    stem_text: str,
+    unwanted: set[str],
+    *,
+    allow_live: bool,
+    requested_phrases: set[str] = frozenset(),
+) -> bool:
+    """Check filename bracketed segments and trailing dash suffix for derivative markers."""
+    for segment in _BRACKETED_RE.findall(stem_text):
+        folded = _fold_raw(segment.replace("_", " "))
+        words = set(folded.split())
+        if any(word in words or _plural(word) in words for word in unwanted):
+            return True
+        if _has_unwanted_phrase(folded, requested_phrases, allow_live=allow_live):
+            return True
+    unbracketed = _BRACKETED_RE.sub(" ", stem_text).strip()
+    match = _TRAILING_DASH_RE.search(unbracketed)
+    if match:
+        folded = _fold_raw(match.group(1).replace("_", " "))
+        words = set(folded.split())
+        if any(word in words or _plural(word) in words for word in unwanted):
+            return True
+        if _has_unwanted_phrase(folded, requested_phrases, allow_live=allow_live):
+            return True
+    return False
+
+
+def _is_derivative_path(files: list[dict[str, Any]], path: str, track: dict[str, Any]) -> bool:
+    """Unified anti-live/derivative check over `_effective_subpath` and filename suffix/brackets."""
+    effective = _effective_subpath(files, path)
+    wanted = _title_words(track)
+    title_raw_folded = _fold_raw(str(track.get("title") or "").replace("_", " "))
+    requested_phrases = _requested_phrases(title_raw_folded)
+    title_requested_live = bool(wanted & _LIVE_WORDS)
+    unwanted_suffix = {word for word in _SUFFIX_DERIVATIVE_WORDS if word not in wanted}
+    parts = effective.split("/")
+    base = parts[-1]
+    stem_text = base.rsplit(".", 1)[0] if "." in base else base
+    if _has_suffix_derivative(
+        stem_text,
+        unwanted_suffix,
+        allow_live=title_requested_live,
+        requested_phrases=requested_phrases,
+    ):
+        return True
+    unwanted_path = {word for word in _PATH_DERIVATIVE_WORDS if word not in wanted}
+    artist_folded = _fold_raw(str(track.get("artist") or "").replace("_", " "))
+    for segment in (*parts[:-1], stem_text):
+        cleaned = _strip_artist_prefix(segment, artist_folded)
+        folded_seg = _fold_raw(cleaned.replace("_", " "))
+        seg_words = set(folded_seg.split())
+        if any(word in seg_words or _plural(word) in seg_words for word in unwanted_path):
+            return True
+        if _has_unwanted_phrase(folded_seg, requested_phrases, allow_live=title_requested_live):
+            return True
+        if _TOUR_WITH_YEAR.search(folded_seg) and "tour" not in wanted:
+            return True
+    return False
+
+
 def choose_audio_file(
     files: list[dict[str, Any]], track: dict[str, Any], *, strict: bool = False
 ) -> int | None:
@@ -477,27 +666,45 @@ def choose_audio_file(
         return None
     wanted = _title_words(track)
     artist = set(fold_query(str(track.get("artist") or "")).split())
-    unwanted = tuple(word for word in DERIVATIVE_FILE_WORDS if word not in wanted)
-    best: tuple[int, int, int, int] | None = None
+    title_raw_folded = _fold_raw(str(track.get("title") or "").replace("_", " "))
+    requested_markers = wanted & _SUFFIX_DERIVATIVE_WORDS
+    core_wanted = wanted - requested_markers
+    match_raw = bool(requested_markers) or bool(_DERIVATIVE_PHRASES_RE.search(title_raw_folded))
+    best: tuple[int, int, int, int, int] | None = None
     for item in tracks:
         name = str(item.get("name") or "")
         stem = _stem_tokens(name)
-        if not wanted or not wanted <= set(stem):
+        if match_raw:
+            base = name.rsplit("/", 1)[-1]
+            stem_for_match = set(_fold_raw((base.rsplit(".", 1)[0] if "." in base else base).replace("_", " ")).split())
+        else:
+            stem_for_match = set(stem)
+        if not wanted:
             continue
-        path_words = set(fold_query(name.replace("_", " ")).split())
-        derivative = 1 if any(word in path_words for word in unwanted) else 0
+        if wanted <= stem_for_match:
+            in_stem = 0
+        elif requested_markers and core_wanted and core_wanted <= stem_for_match:
+            effective = _effective_subpath(files, name)
+            effective_words = set(_fold_raw(effective.replace("_", " ")).split())
+            if not requested_markers <= effective_words:
+                continue
+            in_stem = 1
+        else:
+            continue
+        derivative = 1 if _is_derivative_path(files, name, track) else 0
         extras = len(
             {token for token in stem if not token.isdigit()} - wanted - artist - SEARCH_STOPWORDS
         )
-        candidate = (derivative, extras, int(item.get("length") or 0), int(item["index"]))
+        candidate = (derivative, in_stem, extras, int(item.get("length") or 0), int(item["index"]))
         if best is None or candidate < best:
             best = candidate
     if strict:
-        return best[3] if best is not None and best[0] == 0 else None
+        return best[4] if best is not None and best[0] == 0 else None
     if best is not None:
-        return best[3]
+        return best[4] if best[0] == 0 else None
     if len(audio) == 1 and len(tracks) == 1:
-        return int(tracks[0]["index"])
+        idx = int(tracks[0]["index"])
+        return idx if not other_version(files, idx, track) else None
     # Part of a classical work: the file is "02 - II. Adagio", and the work is in the folder.
     title = str(track.get("title") or "")
     parts = [
@@ -509,22 +716,13 @@ def choose_audio_file(
 
 
 def other_version(files: list[dict[str, Any]], index: int, track: dict[str, Any]) -> bool:
-    """The chosen file name promises the wrong version: remix, live, demo and others.
+    """The chosen file name or path promises the wrong version: remix, live, demo and others.
 
-    Such a file may play if there is no other, but it must not be remembered for the song -
-    otherwise a remix would become "this song" forever.
+    Such a file must not be remembered or blindly trusted on re-check.
     """
-    wanted = _title_words(track)
-    unwanted = [word for word in DERIVATIVE_FILE_WORDS if word not in wanted]
     for item in files:
         if int(item["index"]) == index:
-            # The file and its folder: "Live/01 - One.flac" is a concert, and the top
-            # directory "Discography [Studio + Live]" is all albums at once.
-            near = "/".join(str(item.get("name") or "").split("/")[-2:])
-            words = set(fold_query(near.replace("_", " ")).split())
-            return _version_marked(words, _own_words(track), near) or any(
-                word in words or _plural(word) in words for word in unwanted
-            )
+            return _is_derivative_path(files, str(item.get("name") or ""), track)
     return False
 
 

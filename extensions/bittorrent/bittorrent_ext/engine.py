@@ -450,7 +450,8 @@ class Engine:
     ) -> tuple[dict[str, Any], str] | None:
         """One candidate up to first bytes; `None` — failed, reason in log and in `mine["reason"]`."""
         locator = candidate.get("source_locator")
-        stop_check = lambda: bool(race["stop"])
+        def stop_check() -> bool:
+            return bool(race["stop"])
         if stop_check():
             return None
         try:
@@ -485,7 +486,11 @@ class Engine:
             self.mark_failed(locator, info_hash)
             return None
         # Remembered file already played and its tags were verified.
-        if candidate.get("remembered_file") is not None and candidate.get("verified"):
+        if (
+            candidate.get("remembered_file") is not None
+            and candidate.get("verified")
+            and not extra.get("reselected")
+        ):
             verdict = "ok"
         else:
             mine["probing"] = time.monotonic()
@@ -705,9 +710,16 @@ class Engine:
                 self._remember_peers(known, discovered_peers)
         remembered = chosen.get("remembered_file")
         file_index: int | None
-        if remembered is not None and any(int(item["index"]) == remembered for item in files):
+        reselected = False
+        if (
+            remembered is not None
+            and any(int(item["index"]) == int(remembered) for item in files)
+            and not other_version(files, int(remembered), track)
+        ):
             file_index = int(remembered)
         else:
+            if remembered is not None:
+                reselected = True
             file_index = choose_audio_file(files, track)
         if file_index is None:
             # Disc image, SACD image, concert video, APE — nothing to play.
@@ -770,6 +782,8 @@ class Engine:
             "file_size": int(picked.get("length") or 0),
             "via": "cache" if complete else "link" if isinstance(source, str) else "file",
         }
+        if reselected:
+            extra["reselected"] = True
         if info_hash:
             self.files_by_hash.setdefault(info_hash, files)
             if discovered_peers:

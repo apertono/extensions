@@ -76,6 +76,12 @@ class IdBody(BaseModel):
 class FailedBody(BaseModel):
     id: str
     reason: str
+    file_version: str | None = None
+
+
+class UnquarantineBody(BaseModel):
+    id: str
+    file_version: str | None = None
 
 
 class PinBody(BaseModel):
@@ -129,7 +135,7 @@ def create_app(
     index_urls: list[str] | None = None,
 ) -> FastAPI:
     from bittorrent_ext.index_catalog import install_index_catalog
-    from bittorrent_ext.store import Store
+    from bittorrent_ext.store import Store, make_file_version
 
     if storage_limit_bytes is None:
         storage_limit_bytes = int(_env_float("STORAGE_LIMIT_GB", 300.0) * GB)
@@ -141,8 +147,16 @@ def create_app(
     data_dir = Path(data_dir)
     store = Store(data_dir)
     gateway = RqbitGateway(rqbit_url)
-    ready: dict[str, str] = {}  # ID -> info_hash: prepared in this process
+    ready: dict[str, str] = {}  # ID -> file_version (info_hash:file_index): prepared in this process
+    ready_lock = threading.Lock()
     prepared_at: dict[str, float] = {}  # info_hash -> when prepared (monotonic): protection against eviction
+
+    def _ready_hash(value: str) -> str:
+        return value.rsplit(":", 1)[0].casefold() if ":" in value else value.casefold()
+
+    def _is_ready_for(file_id: str, record: dict[str, Any]) -> bool:
+        fv = make_file_version(record.get("info_hash"), record.get("file_index"))
+        return fv is not None and ready.get(file_id) == fv
 
     def prepared(info_hash: str, when: float) -> None:
         if info_hash:
@@ -156,7 +170,10 @@ def create_app(
     pool = ThreadPoolExecutor(max_workers=8)
 
     def in_use(info_hash: str) -> bool:
-        return info_hash in ready.values() or store.pinned_hash(info_hash)
+        target = info_hash.casefold()
+        with ready_lock:
+            active = any(_ready_hash(value) == target for value in ready.values())
+        return active or store.pinned_hash(info_hash)
 
     engine = Engine(
         gateway,
@@ -217,8 +234,9 @@ def create_app(
             gone = str(torrent.get("info_hash") or "").casefold()
             prepared_at.pop(gone, None)
             # ID is "not ready" again: subsequent Play will re-download the release instead of answering "ready" from memory.
-            for file_id in [key for key, value in ready.items() if value.casefold() == gone]:
-                ready.pop(file_id, None)
+            with ready_lock:
+                for file_id in [key for key, value in ready.items() if _ready_hash(value) == gone]:
+                    ready.pop(file_id, None)
         if chosen:
             freed_bytes = sum(int((t.get("stats") or {}).get("progress_bytes") or 0) for t in chosen)
             logger.info("sweep: evicted %d torrents, %d MB", len(chosen), freed_bytes // 1_000_000)
@@ -255,6 +273,8 @@ def create_app(
         install_index_catalog(app, index_urls)
     app.state.store = store
     app.state.engine = engine
+    app.state.ready = ready
+    app.state.ready_lock = ready_lock
     app.state.storage_limit_bytes = storage_limit_bytes
     app.state.storage_min_free_bytes = storage_min_free_bytes
     app.state.sweep = sweep
@@ -282,6 +302,8 @@ def create_app(
         record = store.get(file_id)
         if record is None:
             return "failed", "not_found"
+        if store.is_record_bad(record):
+            return "failed", "unavailable"
         if record.get("info_hash"):
             # Being prepared right now: release is already in rqbit, do not hand it to eviction.
             prepared(str(record["info_hash"]), time.monotonic())
@@ -302,10 +324,9 @@ def create_app(
         name = str(extra.get("file_name") or "")
         suffix = name.rsplit(".", 1)[-1].casefold() if "." in name else ""
         fmt = FORMATS.get(suffix, record.get("fmt") or "mp3")
-        info_hash = str(extra.get("info_hash") or record.get("info_hash") or "")
+        info_hash = str(extra.get("info_hash") or record.get("info_hash") or "").casefold()
+        file_index = int(extra["file_index"])
         fields: dict[str, Any] = {
-            "file_index": int(extra["file_index"]),
-            "info_hash": info_hash,
             "verified": 1 if extra.get("verified") else 0,
             "fmt": fmt,
             "size": int(extra.get("file_size") or 0) or record.get("size"),
@@ -313,18 +334,25 @@ def create_app(
         }
         if extra.get("source_locator"):
             fields["locator"] = extra["source_locator"]
-        store.update(file_id, **fields)
-        ready[file_id] = info_hash
-        prepared(info_hash, time.monotonic())
-        now = swarm_of(info_hash, fields["file_index"], fields["size"], extra.get("rqbit_id")) or {}
-        delivered.discard(file_id)
-        swarms[file_id] = {**now, "via": "cache" if cached else extra.get("via")}
+        now = swarm_of(info_hash, file_index, fields["size"], extra.get("rqbit_id")) or {}
+        with ready_lock:
+            fv = make_file_version(info_hash, file_index)
+            if fv is None or not store.commit_prepared(file_id, info_hash=info_hash, file_index=file_index, **fields):
+                ready.pop(file_id, None)
+                return "failed", "unavailable"
+            ready[file_id] = fv
+            prepared(info_hash, time.monotonic())
+            delivered.discard(file_id)
+            swarms[file_id] = {**now, "via": "cache" if cached else extra.get("via")}
         return "ready", None
 
     def ready_answer(record: dict[str, Any]) -> JSONResponse:
         """`ready` with swarm: first response after preparation carries its snapshot, later ones — fresh if file is complete."""
         file_id = record["id"]
         answer: dict[str, Any] = {"state": "ready", "format": record["fmt"], "size": record["size"]}
+        fv = make_file_version(record.get("info_hash"), record.get("file_index"))
+        if fv:
+            answer["file_version"] = fv
         if file_id in delivered:
             fresh = swarm_of(str(record.get("info_hash") or ""), record.get("file_index"), record.get("size"))
             if fresh and fresh["have_pct"] == 100:
@@ -387,6 +415,14 @@ def create_app(
             if file_id in seen:
                 continue
             seen.add(file_id)
+            existing = store.get(file_id)
+            if existing is not None:
+                if store.is_record_bad(existing) or (
+                    existing.get("file_index") is None and store.is_bad_file(info_hash, hint)
+                ):
+                    continue
+            elif store.is_bad_file(info_hash, hint):
+                continue
             fmt = _format_hint(hit)
             store.add(
                 {
@@ -405,6 +441,8 @@ def create_app(
             if locator:
                 raw_locators[file_id] = str(locator)
             record = store.get(file_id) or {}
+            if store.is_record_bad(record):
+                continue
             confidence = float(hit.get("confidence") or 0.0)
             if any(engine.recently_failed(key) for key in keys_of({"id": file_id, **record})):
                 confidence *= 0.5
@@ -422,28 +460,54 @@ def create_app(
 
     @app.post("/v1/prepare")
     def prepare(body: IdBody) -> Response:
-        record = store.get(body.id)
-        if record is None:
-            return _unknown()
-        if body.id in ready:
+        with ready_lock:
+            record = store.get(body.id)
+            if record is None:
+                return _unknown()
+            if store.is_record_bad(record):
+                ready.pop(body.id, None)
+                return JSONResponse({"state": "failed", "reason": "unavailable"})
+            already_ready = _is_ready_for(body.id, record)
+        if already_ready:
             return ready_answer(record)
         state, reason = run(body.id, PREPARE_WAIT_S)
         if state == "preparing":
             return JSONResponse({"state": "preparing"})
         if state == "failed":
             return JSONResponse({"state": "failed", "reason": reason})
-        return ready_answer(store.get(body.id) or record)
+        with ready_lock:
+            fresh = store.get(body.id)
+            if fresh is None:
+                ready.pop(body.id, None)
+                return _unknown()
+            if store.is_record_bad(fresh):
+                ready.pop(body.id, None)
+                return JSONResponse({"state": "failed", "reason": "unavailable"})
+            if not _is_ready_for(body.id, fresh):
+                return JSONResponse({"state": "failed", "reason": "unavailable"})
+        return ready_answer(fresh)
 
     @app.api_route("/v1/files/{file_id}", methods=["GET", "HEAD"])
     def files(file_id: str, request: Request) -> Response:
-        record = store.get(file_id)
-        if record is None:
-            return _unknown()
-        if file_id not in ready:
+        with ready_lock:
+            record = store.get(file_id)
+            if record is None:
+                return _unknown()
+            if store.is_record_bad(record):
+                ready.pop(file_id, None)
+                return JSONResponse({"error": "gone"}, status_code=410)
+            is_ready = _is_ready_for(file_id, record)
+        if not is_ready:
             state, _ = run(file_id, FILES_WAIT_S)
-            if state != "ready":
-                return _unavailable()
-            record = store.get(file_id) or record
+            with ready_lock:
+                record = store.get(file_id)
+                if record is None:
+                    return _unknown()
+                if store.is_record_bad(record):
+                    ready.pop(file_id, None)
+                    return JSONResponse({"error": "gone"}, status_code=410)
+                if state != "ready" or not _is_ready_for(file_id, record):
+                    return _unavailable()
         torrent_id = engine.current_torrent_id(record)
         if torrent_id is None:
             return _unavailable()
@@ -474,17 +538,39 @@ def create_app(
             store.played(str(record["info_hash"]), time.time())
         response.headers["content-type"] = audio_type(f"x.{record['fmt']}")
         response.headers["accept-ranges"] = "bytes"
+        fv = make_file_version(record.get("info_hash"), record.get("file_index"))
+        if fv:
+            response.headers["X-Apertono-File-Version"] = fv
         return response
 
     @app.post("/v1/failed", status_code=204)
     def failed(body: FailedBody) -> Response:
-        record = store.get(body.id)
-        if record is None:
-            return _unknown()
-        engine.mark_failed(*keys_of(record))
-        ready.pop(body.id, None)
-        store.update(body.id, verified=0)
+        if body.reason == "confirmed_decode_failure":
+            with ready_lock:
+                if body.file_version is None and store.get(body.id) is None:
+                    return _unknown()
+                matched = store.mark_corrupt(
+                    body.id, body.reason, time.time(), file_version=body.file_version
+                )
+                if matched is not None:
+                    ready.pop(body.id, None)
+                    engine.mark_failed(*keys_of(matched))
+            logger.info("reported failed: %s", body.reason)
+            return Response(status_code=204)
+        with ready_lock:
+            record = store.get(body.id)
+            if record is None:
+                return _unknown()
+            engine.mark_failed(*keys_of(record))
+            ready.pop(body.id, None)
+            store.update(body.id, verified=0)
         logger.info("reported failed: %s", body.reason)
+        return Response(status_code=204)
+
+    @app.post("/v1/unquarantine", status_code=204)
+    def unquarantine(body: UnquarantineBody) -> Response:
+        with ready_lock:
+            store.clear_bad(body.id, file_version=body.file_version)
         return Response(status_code=204)
 
     @app.post("/v1/pins", status_code=204)
